@@ -1,0 +1,398 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+namespace XpsControl
+{
+    class Theme
+    {
+        public Color Back, Button, Text, Muted, Accent, OnAccent, Error;
+        public static readonly Theme Dark = new Theme { Back = C(0x1C1C1E), Button = C(0x2E2E32), Text = C(0xF2F2F2), Muted = C(0xA8A8AE), Accent = C(0x4C9FFF), OnAccent = C(0x071A30), Error = C(0xFF8A80) };
+        public static readonly Theme Light = new Theme { Back = C(0xF5F5F7), Button = C(0xE2E2E7), Text = C(0x1B1B1D), Muted = C(0x5C5C63), Accent = C(0x0A5FC4), OnAccent = Color.White, Error = C(0xB3261E) };
+        static Color C(int rgb) { return Color.FromArgb(255, Color.FromArgb(rgb)); }
+        public static Theme FromWindows()
+        {
+            object v = Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme", 0);
+            return v is int && (int)v == 1 ? Light : Dark;
+        }
+    }
+
+    /// <summary>A row of buttons of which one is the current setting.</summary>
+    class ChoiceRow<T>
+    {
+        public readonly TableLayoutPanel Panel;
+        readonly Dictionary<T, Button> buttons = new Dictionary<T, Button>();
+        readonly Theme theme;
+
+        public ChoiceRow(Theme theme, int height, int gap, IEnumerable<KeyValuePair<T, string>> choices, Action<T> pick)
+        {
+            this.theme = theme;
+            var list = choices.ToList();
+            Panel = new TableLayoutPanel { Dock = DockStyle.Top, Height = height, ColumnCount = list.Count, RowCount = 1, Margin = Padding.Empty };
+            foreach (var c in list)
+            {
+                Panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f / list.Count));
+                var b = new Button { Text = c.Value, Dock = DockStyle.Fill, FlatStyle = FlatStyle.Flat, Margin = new Padding(0, 0, gap, 0), UseVisualStyleBackColor = false };
+                b.FlatAppearance.BorderSize = 0;
+                b.Click += (s, e) => pick(c.Key);
+                buttons[c.Key] = b;
+                Panel.Controls.Add(b);
+            }
+            Select(default(T), false);
+        }
+
+        public void Select(T value, bool known = true)
+        {
+            foreach (var b in buttons)
+            {
+                bool on = known && EqualityComparer<T>.Default.Equals(b.Key, value);
+                b.Value.BackColor = on ? theme.Accent : theme.Button;
+                b.Value.ForeColor = on ? theme.OnAccent : theme.Text;
+                b.Value.AccessibleDescription = on ? "Current setting" : "";
+            }
+        }
+    }
+
+    class MainForm : Form
+    {
+        readonly IHardware hw;
+        readonly Theme theme = Theme.FromWindows();
+        readonly float scale;
+        readonly FlowLayoutPanel body;
+        readonly Label status, battery, live;
+        bool polling;
+        readonly NotifyIcon tray;
+        readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 3000 };
+        readonly SemaphoreSlim gate = new SemaphoreSlim(1, 1); // one hardware call at a time
+        bool exiting;
+
+        int S(int px) { return (int)Math.Round(px * scale); }
+
+        public MainForm(IHardware hw, float? forcedScale)
+        {
+            this.hw = hw;
+            using (var g = CreateGraphics()) scale = forcedScale ?? g.DpiX / 96f;
+            Font = new Font("Segoe UI", S(13), FontStyle.Regular, GraphicsUnit.Pixel);
+            Text = "XPS Control"; BackColor = theme.Back; ForeColor = theme.Text;
+            FormBorderStyle = FormBorderStyle.FixedSingle; MaximizeBox = false; MinimizeBox = false;
+            ShowInTaskbar = false; StartPosition = FormStartPosition.Manual; AutoScaleMode = AutoScaleMode.None;
+            Icon = MakeIcon();
+
+            body = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoSize = true, Padding = new Padding(S(16), S(12), S(16), S(14)) };
+            Controls.Add(body);
+            battery = AddLabel(hw.Model, theme.Muted);
+            live = AddLabel(" ", theme.Muted);
+            status = AddLabel("Reading the laptop…", theme.Muted);
+
+            tray = new NotifyIcon { Icon = Icon, Text = "XPS Control", Visible = true, ContextMenuStrip = new ContextMenuStrip() };
+            tray.ContextMenuStrip.Items.Add("Open", null, (s, e) => Popup());
+            tray.ContextMenuStrip.Items.Add("Exit", null, (s, e) => { exiting = true; Close(); });
+            tray.MouseClick += (s, e) => { if (e.Button != MouseButtons.Left) return; if (Visible) Hide(); else Popup(); };
+            timer.Tick += async (s, e) => await Poll();
+            VisibleChanged += (s, e) => timer.Enabled = Visible; // nothing runs while the window is hidden
+            Load += async (s, e) => { Fit(); await Build(); };
+        }
+
+        int RowWidth { get { return S(400); } }
+
+        Label AddLabel(string text, Color color, int top = 0, bool bold = false)
+        {
+            var l = new Label { Text = text, ForeColor = color, AutoSize = true, MaximumSize = new Size(RowWidth, 0), Margin = new Padding(0, S(top), 0, S(4)) };
+            if (bold) l.Font = new Font(Font, FontStyle.Bold);
+            body.Controls.Add(l);
+            return l;
+        }
+
+        void Heading(string text) { AddLabel(text, theme.Text, 12, true); }
+
+        ChoiceRow<T> AddRow<T>(IEnumerable<KeyValuePair<T, string>> choices, Action<T> pick)
+        {
+            var row = new ChoiceRow<T>(theme, S(36), S(4), choices, pick);
+            row.Panel.Dock = DockStyle.None; row.Panel.Width = RowWidth;
+            body.Controls.Add(row.Panel);
+            return row;
+        }
+
+        static KeyValuePair<T, string> Choice<T>(T k, string v) { return new KeyValuePair<T, string>(k, v); }
+
+        async Task<T> Run<T>(Func<T> work)
+        {
+            await gate.WaitAsync();
+            try { return await Task.Run(work); } finally { gate.Release(); }
+        }
+
+        /// <summary>Applies a change, then shows what the laptop now reports, whether or not the change worked.</summary>
+        async void Apply(string what, Action change, Func<Task> refresh, string done = null)
+        {
+            Say(done == null ? "Applying " + what + "…" : what + "…", false);
+            string error = null;
+            try { await Run(() => { change(); return 0; }); }
+            catch (Exception e) { error = e.Message; }
+            try { await refresh(); } catch (Exception e) { error = error ?? e.Message; }
+            Say(error ?? done ?? what + " is set.", error != null);
+        }
+
+        void Say(string text, bool error) { status.Text = text; status.ForeColor = error ? theme.Error : theme.Muted; Fit(); }
+
+        async Task Build()
+        {
+            var problems = new List<string>();
+            Func<string, Func<Task>, Task> Section = async (name, add) =>
+            {
+                try { await add(); } catch (Exception e) { problems.Add(name + ": " + e.Message); }
+                body.Controls.SetChildIndex(status, body.Controls.Count - 1);
+                Fit();
+            };
+            await Section("Windows power mode", BuildPower);
+            await Section("CPU boost", BuildBoost);
+            await Section("Thermal mode", BuildThermal);
+            await Section("Battery", BuildCharge);
+            await Section("Dell software", BuildDellSoftware);
+            var report = AddRow(new[] { Choice(0, "Copy report"), Choice(1, "Hide to tray") }, async i =>
+            {
+                if (i == 1) { Hide(); return; }
+                Say("Writing the report…", false);
+                try { Clipboard.SetText(await Run(hw.Report)); Say("Report copied. It has no serial numbers.", false); }
+                catch (Exception e) { Say(e.Message, true); }
+            });
+            report.Panel.Margin = new Padding(0, S(16), 0, S(6));
+            body.Controls.SetChildIndex(status, body.Controls.Count - 1);
+            Say(problems.Count == 0 ? "Ready." : string.Join("\n", problems), problems.Count > 0);
+            await Poll();
+        }
+
+        async Task BuildPower()
+        {
+            var now = await Run(hw.ReadPowerMode);
+            Heading("Windows power mode");
+            ChoiceRow<Guid> row = null;
+            var names = new[] { Choice(PowerModes.Efficiency, "Efficiency"), Choice(PowerModes.Balanced, "Balanced"), Choice(PowerModes.Performance, "Performance") };
+            row = AddRow(names, m => Apply(names.First(n => n.Key == m).Value + " power mode", () => hw.SetPowerMode(m),
+                async () => row.Select(await Run(hw.ReadPowerMode))));
+            row.Select(now);
+        }
+
+        async Task BuildBoost()
+        {
+            var now = await Run(hw.ReadBoost);
+            if (now == null) return;
+            Heading("CPU boost");
+            ChoiceRow<bool> row = null;
+            row = AddRow(new[] { Choice(true, "On (faster)"), Choice(false, "Off (cooler, quieter)") }, on => Apply(on ? "CPU boost on" : "CPU boost off", () => hw.SetBoost(on), async () =>
+            {
+                var after = await Run(hw.ReadBoost);
+                row.Select(after == true, after != null);
+            }));
+            row.Select(now.Value);
+        }
+
+        async Task BuildDellSoftware()
+        {
+            var now = await Run(hw.ReadDellSoftware);
+            if (now == null) return;
+            Heading("Dell's background software");
+            var caption = AddLabel("", theme.Muted);
+            ChoiceRow<bool> row = null;
+            Action<DellSoftware> show = d =>
+            {
+                string size = d.Megabytes >= 1000 ? (d.Megabytes / 1000.0).ToString("0.0") + " GB" : d.Megabytes + " MB";
+                caption.Text = d.Programs + " programs, about " + size + " of memory" + (d.Paused ? " still running" : "");
+                row.Select(d.Paused);
+            };
+            row = AddRow(new[] { Choice(false, "Running"), Choice(true, "Paused") }, pause =>
+            {
+                if (pause && MessageBox.Show(this, "Pause Dell's update and support services?\n\nYou will not get driver and BIOS updates from Dell, or SupportAssist, until you choose Running again. Do not pause while Dell is installing an update.",
+                    "XPS Control", MessageBoxButtons.OKCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.OK) return;
+                Apply(pause ? "Pausing Dell's software" : "Restoring Dell's software", pause ? (Action)hw.PauseDellSoftware : hw.RestoreDellSoftware,
+                    async () => show(await Run(hw.ReadDellSoftware)), pause ? "Dell's software is paused." : "Dell's software is running again.");
+            });
+            show(now);
+        }
+
+        async Task BuildThermal()
+        {
+            var now = await Run(hw.ReadThermal);
+            Heading("Dell thermal mode");
+            if (now == null) { AddLabel("Dell does not let apps change it on this laptop.", theme.Muted); return; }
+            ChoiceRow<Thermal> row = null;
+            var all = new[] { Choice(Thermal.Quiet, "Quiet"), Choice(Thermal.Cool, "Cool"), Choice(Thermal.Balanced, "Balanced"), Choice(Thermal.Performance, "Ultra") };
+            var names = all.Where(c => (now.Supported & c.Key) != 0).ToList();
+            row = AddRow(names, m => Apply(names.First(n => n.Key == m).Value + " thermal mode", () => hw.SetThermal(m),
+                async () => row.Select((await Run(hw.ReadThermal)).Current)));
+            row.Select(now.Current);
+        }
+
+        async Task BuildCharge()
+        {
+            var now = await Run(hw.ReadCharge);
+            string health = null;
+            try { health = await Run(hw.ReadBatteryHealth); } catch (Exception) { } // some batteries do not say
+            Heading("Battery");
+            if (health != null) AddLabel(health, theme.Muted);
+            if (now == null) { AddLabel("Dell does not let apps change charging on this laptop. Look in the BIOS menu (F2 at startup).", theme.Muted); return; }
+            var all = new[] { Choice("Adaptive", "Adaptive"), Choice("Standard", "Standard"), Choice("Express", "Fast"), Choice("PrimAcUse", "Plugged in") };
+            var names = all.Where(c => now.Supported.Count == 0 || now.Supported.Contains(c.Key)).ToList();
+            ChoiceRow<string> row = null; Label caption = null; TrackBar slider = null;
+            Action<ChargeState> show = s =>
+            {
+                row.Select(s.Mode);
+                if (slider == null) return;
+                if (s.Stop != null) slider.Value = Math.Max(slider.Minimum, Math.Min(slider.Maximum, s.Stop.Value));
+                caption.Text = s.Mode == "Custom" ? "Stops charging at " + s.Stop + "%, starts again below " + s.Start + "%" : "Charge limit is off. Drag to set one.";
+            };
+            Func<Task> refresh = async () => show(await Run(hw.ReadCharge));
+            row = AddRow(names, t => Apply(names.First(n => n.Key == t).Value + " charging", () => hw.SetChargeMode(t), refresh));
+            if (now.Stop != null && (now.Supported.Count == 0 || now.Supported.Contains("Custom")))
+            {
+                caption = AddLabel("", theme.Muted, 6);
+                slider = AddSlider("Charge limit", ChargeRules.MinStop, ChargeRules.MaxStop, 5, 1,
+                    v => caption.Text = "Stop charging at " + v + "%",
+                    v => Apply(v + "% charge limit", () => hw.SetChargeLimit(v), refresh));
+            }
+            show(now);
+        }
+
+        /// <summary>Previews while moving; applies once the mouse is released or the keys have been still for a moment.</summary>
+        TrackBar AddSlider(string name, int min, int max, int large, int small, Action<int> preview, Action<int> apply)
+        {
+            var t = new TrackBar { AccessibleName = name, Minimum = min, Maximum = max, LargeChange = large, SmallChange = small, TickStyle = TickStyle.None, AutoSize = false, Width = RowWidth, Height = S(30), Margin = Padding.Empty, BackColor = theme.Back };
+            var settle = new System.Windows.Forms.Timer { Interval = 700 };
+            // Scroll can also fire when the program moves the slider, so it only updates the caption.
+            // A firmware write needs real input: a released mouse button, a slider key or the wheel.
+            Action settleSoon = () => { settle.Stop(); settle.Start(); };
+            var keys = new[] { Keys.Left, Keys.Right, Keys.Up, Keys.Down, Keys.PageUp, Keys.PageDown, Keys.Home, Keys.End };
+            t.Scroll += (s, e) => preview(t.Value);
+            t.MouseUp += (s, e) => { if (e.Button == MouseButtons.Left) settleSoon(); };
+            t.KeyUp += (s, e) => { if (keys.Contains(e.KeyCode)) settleSoon(); };
+            t.MouseWheel += (s, e) => settleSoon();
+            settle.Tick += (s, e) => { if (Control.MouseButtons != MouseButtons.None) return; settle.Stop(); preview(t.Value); apply(t.Value); };
+            body.Controls.Add(t);
+            return t;
+        }
+
+        async Task Poll()
+        {
+            try
+            {
+                var p = SystemInformation.PowerStatus;
+                if (p.BatteryLifePercent >= 0 && p.BatteryLifePercent <= 1)
+                    battery.Text = hw.Model + "  ·  " + Math.Round(p.BatteryLifePercent * 100) + "% " + (p.PowerLineStatus == PowerLineStatus.Online ? "plugged in" : "on battery");
+            }
+            catch (Exception) { } // the model name stays; a missing battery reading must not stop the others
+            if (polling || !Visible) return;
+            polling = true;
+            try { live.Text = await Run(hw.ReadLive); }
+            catch (Exception) { live.Text = "Readings are not available."; }
+            finally { polling = false; }
+        }
+
+        void Fit()
+        {
+            ClientSize = body.PreferredSize;
+            var a = Screen.PrimaryScreen.WorkingArea;
+            Location = new Point(a.Right - Width - S(10), a.Bottom - Height - S(10));
+        }
+
+        void Popup() { Show(); Fit(); Activate(); }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            if (!exiting && e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; Hide(); return; }
+            timer.Stop(); tray.Visible = false; tray.Dispose();
+            base.OnFormClosing(e);
+        }
+
+        static Icon MakeIcon()
+        {
+            using (var bmp = new Bitmap(32, 32))
+            {
+                using (var g = Graphics.FromImage(bmp))
+                using (var pen = new Pen(Theme.Dark.Accent, 4) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+                {
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.DrawArc(pen, 4, 5, 24, 24, 150, 240);
+                    g.DrawLine(pen, 16, 17, 22, 11);
+                }
+                return Icon.FromHandle(bmp.GetHicon());
+            }
+        }
+    }
+
+    static class Program
+    {
+        [STAThread]
+        static int Main(string[] args)
+        {
+            if (args.Contains("--self-test")) return SelfTest.Run();
+            bool demo = args.Contains("--demo");
+            bool first;
+            using (var one = new Mutex(true, "XpsControl.SingleInstance", out first))
+            {
+                if (!first) { MessageBox.Show("XPS Control is already running. Look for it in the tray.", "XPS Control"); return 1; }
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                string s = args.FirstOrDefault(a => a.StartsWith("--scale="));
+                float? scale = s == null ? (float?)null : float.Parse(s.Substring(8), System.Globalization.CultureInfo.InvariantCulture);
+                Application.Run(new MainForm(demo ? new DemoHardware(args.Contains("--locked")) : (IHardware)new DellHardware(), scale));
+                return 0;
+            }
+        }
+    }
+
+    static class SelfTest
+    {
+        public static int Run()
+        {
+            int failed = 0;
+            Action<string, bool> Check = (name, ok) => { Console.WriteLine((ok ? "ok   " : "FAIL ") + name); if (!ok) failed++; };
+            var f = ThermalFrame.Build(4096, 17, 19, 1, 4);
+            Check("frame header", BitConverter.ToString(f, 0, 12) == "11-00-13-00-01-00-00-00-04-00-00-00");
+            Check("untouched frame is an error", ThermalFrame.Status(f) == -3);
+            Check("missing or short reply is an error", ThermalFrame.Status(null) != 0 && ThermalFrame.Status(new byte[8]) != 0);
+            var r = new byte[4096];
+            r[24] = 0x0F; r[28] = 0x04; r[30] = 0x01;
+            var t = ThermalFrame.Parse(r);
+            Check("reply status", ThermalFrame.Status(r) == 0);
+            Check("reply modes", t.Supported == (Thermal)15 && t.Current == Thermal.Quiet);
+            Check("acoustic setting carried over", ThermalFrame.AcousticBits(r) == 0x100);
+            Check("fan list", Sensors.Fans(new byte[] { 0, 0xC4, 0x09, 1, 0, 0, 0xFF, 9, 9 }) == "type 0=2500 rpm; type 1=0 rpm");
+            Check("temperature list", Sensors.Temperatures(new byte[] { 3, 45, 0xFB, 100, 0, 0xFF }) == "type 3=45 C (-5 to 100)");
+            Check("absent or cut-off sensor lists", Sensors.Fans(null) == "none" && Sensors.Fans(new byte[] { 0, 1 }) == "none" && Sensors.Temperatures(new byte[] { 0xFF }) == "none");
+            var table = new List<byte> { 1, 6, 0, 0, 1, 2, 65, 66, 0, 67, 0, 0 };                       // a structure with strings
+            table.AddRange(new byte[] { 0xDA, 23, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x43, 3, 0x20, 1, 5, 0, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0 });
+            table.AddRange(new byte[] { 0xDA, 17, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x4A, 3, 0x30, 1, 0, 0, 0, 0, 127, 4, 0, 0, 0, 0 });
+            var tokens = Tokens.Parse(table.ToArray());
+            Check("token tables", tokens.Count == 2 && tokens[0x343].Item1 == 0x120 && tokens[0x343].Item2 == 5 && tokens[0x34A].Item1 == 0x130);
+            Check("no or damaged token table", Tokens.Parse(null).Count == 0 && Tokens.Parse(new byte[] { 0xDA, 200, 0, 0, 0 }).Count == 0 && Tokens.Parse(new byte[8]).Count == 0);
+            table.AddRange(new byte[] { 0xDA, 17, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x41, 3, 0xFF, 0xFF, 0, 0, 0, 0 });
+            Check("unusable token ignored", !Tokens.Parse(table.ToArray()).ContainsKey(0x341));
+            Check("XPS 13 reply is unsupported", ThermalFrame.Status(new byte[] { 17, 0, 19, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFE, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }) == -2);
+            Check("XPS 13 temperatures", Readings.Warmest(new[] { 41, 41, 41, 0, 29, 46, 34, 0, 32, 35, 46, 0 }) == 46 && Readings.Warmest(new[] { 0, 0, 255 }) == null);
+            Check("battery health", Readings.Health(50000, 45000, null) == "Battery health 90% (45.0 of 50.0 Wh)" && Readings.Health(0, 45000, 3) == null);
+            Check("saved service round trip", SavedService.Read(SavedService.Write("Auto", "Running")).Equals(Tuple.Create("Automatic", true)) &&
+                SavedService.Read(SavedService.Write("Manual", "Stopped")).Equals(Tuple.Create("Manual", false)));
+            Check("damaged saved service ignored", SavedService.Read(null) == null && SavedService.Read("Boot|Running") == null && SavedService.Read("x") == null);
+            Check("fan calls limited to reads", DiagRead.Allowed(0xfea3) && DiagRead.Allowed(0x02a3) && DiagRead.Allowed(0x10a3) &&
+                !new uint[] { 0x01a3, 0x30a3, 0x31a3, 0x34a3, 0x35a3, 0 }.Any(DiagRead.Allowed));
+            Check("fan answers", DiagRead.Failed(0xffff, 0x02a3) && DiagRead.Failed(0x02a3, 0x02a3) && !DiagRead.Failed(2600, 0x02a3));
+            // Walk every limit to every other, checking each intermediate state Dell would see.
+            bool legal = true;
+            for (int from = 55; from <= 100; from++)
+                for (int to = 55; to <= 100; to++)
+                {
+                    int start = ChargeRules.StartFor(from), stop = from, ns = ChargeRules.StartFor(to);
+                    if (ChargeRules.StopFirst(ns, stop)) { stop = to; legal &= stop - start >= 5; start = ns; }
+                    else { start = ns; legal &= stop - start >= 5; stop = to; }
+                    legal &= start >= 50 && start <= 95 && stop - start >= 5;
+                }
+            Check("charge limits legal at every step", legal);
+            return failed;
+        }
+    }
+}
