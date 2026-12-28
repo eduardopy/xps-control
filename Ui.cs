@@ -77,14 +77,17 @@ namespace XpsControl
         public readonly TableLayoutPanel Panel;
         readonly Dictionary<T, RoundButton> buttons = new Dictionary<T, RoundButton>();
 
-        public ChoiceRow(Theme theme, int height, int gap, IEnumerable<KeyValuePair<T, string>> choices, Action<T> pick)
+        public ChoiceRow(Theme theme, int height, int gap, IEnumerable<KeyValuePair<T, string>> choices, Action<T> pick, int lines = 1)
         {
             var list = choices.ToList();
-            Panel = new TableLayoutPanel { Height = height, ColumnCount = list.Count, RowCount = 1, Margin = Padding.Empty };
+            int across = (list.Count + lines - 1) / lines;
+            Panel = new TableLayoutPanel { Height = height * lines + gap * (lines - 1), ColumnCount = across, RowCount = lines, Margin = Padding.Empty };
+            for (int i = 0; i < across; i++) Panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f / across));
+            for (int i = 0; lines > 1 && i < lines; i++) Panel.RowStyles.Add(new RowStyle(SizeType.Absolute, height + (i < lines - 1 ? gap : 0)));
             foreach (var c in list)
             {
-                Panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f / list.Count));
-                var b = new RoundButton(theme, height / 6f) { Text = c.Value, Dock = DockStyle.Fill, Margin = new Padding(0, 0, gap, 0) };
+                bool last = Panel.Controls.Count >= across * (lines - 1);
+                var b = new RoundButton(theme, height / 6f) { Text = c.Value, Dock = DockStyle.Fill, Margin = new Padding(0, 0, gap, last ? 0 : gap) };
                 b.Click += (s, e) => pick(c.Key);
                 buttons[c.Key] = b;
                 Panel.Controls.Add(b);
@@ -154,6 +157,74 @@ namespace XpsControl
         }
     }
 
+    /// <summary>One line of a list with bars. Second follows First in a quieter color.</summary>
+    class BarLine { public string Label, Text; public double First, Second; }
+
+    /// <summary>A label, a thin bar and the figure itself on each line, all to the same scale.</summary>
+    class Bars : Control
+    {
+        readonly Theme theme; readonly float scale, labels, figures;
+        List<BarLine> lines = new List<BarLine>();
+
+        /// <summary>Labels and figures are the parts of the width that the two columns of text take.</summary>
+        public Bars(Theme theme, float scale, float labels, float figures)
+        {
+            this.theme = theme; this.scale = scale; this.labels = labels; this.figures = figures; TabStop = false; Margin = Padding.Empty; Height = 0;
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            SetStyle(ControlStyles.Selectable, false);
+        }
+
+        int Line { get { return (int)(22 * scale); } }
+
+        public void Show(IEnumerable<BarLine> now)
+        {
+            lines = now.ToList();
+            Height = Line * lines.Count;
+            AccessibleName = string.Join("; ", lines.Select(l => l.Label + ": " + l.Text));
+            Invalidate();
+        }
+
+        /// <summary>Square where the bar starts, rounded where it ends.</summary>
+        void Bar(Graphics g, Color color, float x, float y, float width, float height, bool end)
+        {
+            if (width <= 0) return;
+            using (var brush = new SolidBrush(color))
+            {
+                float r = Math.Min(height / 2, width / 2);
+                if (!end || width < 3 * scale) { g.FillRectangle(brush, x, y, Math.Max(width, scale), height); return; }
+                using (var p = new GraphicsPath())
+                {
+                    p.AddLine(x, y, x + width - r, y);
+                    p.AddArc(x + width - 2 * r, y, 2 * r, 2 * r, 270, 90); p.AddArc(x + width - 2 * r, y + height - 2 * r, 2 * r, 2 * r, 0, 90);
+                    p.AddLine(x + width - r, y + height, x, y + height);
+                    p.CloseFigure();
+                    g.FillPath(brush, p);
+                }
+            }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.Clear(theme.Back);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            const TextFormatFlags Flags = TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter;
+            int left = (int)(Width * labels), right = (int)(Width * figures), gap = (int)(8 * scale);
+            float room = Width - left - right - gap, high = 8 * scale, space = 2 * scale;
+            double most = lines.Count == 0 ? 0 : lines.Max(l => l.First + l.Second);
+            for (int i = 0; i < lines.Count; i++)
+            {
+                var l = lines[i]; int y = i * Line;
+                TextRenderer.DrawText(g, l.Label, Font, new Rectangle((int)(3 * scale), y, left - gap, Line), theme.Text, Flags); // in line with the other labels
+                TextRenderer.DrawText(g, l.Text, Font, new Rectangle(Width - right, y, right, Line), theme.Muted, Flags | TextFormatFlags.Right);
+                if (most <= 0) continue;
+                float first = (float)(l.First / most * (room - space)), second = (float)(l.Second / most * (room - space)), top = y + (Line - high) / 2;
+                Bar(g, theme.Accent, left, top, first, high, second <= 0);
+                Bar(g, theme.Muted, left + (first > 0 ? first + space : 0), top, second, high, true);
+            }
+        }
+    }
+
     /// <summary>The short message near the bottom of the screen when a mode changes. It never takes the keyboard or a click.</summary>
     class Popup : Form
     {
@@ -215,7 +286,7 @@ namespace XpsControl
         }
     }
 
-    enum Page { Home, Modes, Display, Power, Sound, Laptop, System }
+    enum Page { Home, Modes, Display, Power, Battery, Sound, Laptop, System }
 
     /// <summary>Everything the Display page shows, read together because one change can move several of them.</summary>
     class DisplayState
@@ -252,7 +323,7 @@ namespace XpsControl
         readonly Popup popup;
         readonly NotifyIcon tray;
         readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 2000 };
-        readonly System.Windows.Forms.Timer alertTimer = new System.Windows.Forms.Timer { Interval = 60000 }; // runs only if the owner turned on the alert or Quiet at low battery
+        readonly System.Windows.Forms.Timer alertTimer = new System.Windows.Forms.Timer { Interval = 60000 }; // runs only if the owner turned on the alert, Quiet at low battery or the comparison of modes
         readonly SemaphoreSlim gate = new SemaphoreSlim(1, 1); // one hardware call at a time
         readonly ChargeAlert alert = new ChargeAlert();
         FlowLayoutPanel into; // where the next label or row goes
@@ -289,7 +360,7 @@ namespace XpsControl
             }
             status = AddLabel("Reading the laptop…", theme.Muted, 10);
             // At the bottom, so that they stay put: the window grows upwards from the taskbar.
-            tabs = AddRow(new[] { Choice(Page.Home, "Home"), Choice(Page.Modes, "Modes"), Choice(Page.Display, "Display"), Choice(Page.Power, "Power"), Choice(Page.Sound, "Sound"), Choice(Page.Laptop, "Laptop"), Choice(Page.System, "System") }, ShowPage);
+            tabs = AddRow(new[] { Choice(Page.Home, "Home"), Choice(Page.Modes, "Modes"), Choice(Page.Display, "Display"), Choice(Page.Power, "Power"), Choice(Page.Battery, "Battery"), Choice(Page.Sound, "Sound"), Choice(Page.Laptop, "Laptop"), Choice(Page.System, "System") }, ShowPage, 2);
             tabs.Panel.Margin = new Padding(0, S(6), 0, 0);
             tabs.Select(Page.Home);
 
@@ -299,7 +370,7 @@ namespace XpsControl
             tray.MouseClick += (s, e) => { if (e.Button != MouseButtons.Left) return; if (Visible) Hide(); else Open(); };
             timer.Tick += async (s, e) => await Poll();
             VisibleChanged += (s, e) => { timer.Enabled = Visible; foreach (var t in tiles) t.Restart(); }; // nothing is read while the window is hidden
-            alertTimer.Tick += (s, e) => CheckBattery();
+            alertTimer.Tick += (s, e) => { CheckBattery(); Measure(); };
             Load += (s, e) => Start();
         }
 
@@ -351,6 +422,7 @@ namespace XpsControl
                 if (next == Page.Home) await Poll();
                 if (next == Page.Display) await RefreshDisplay(); // the brightness keys may have been used
                 if (next == Page.Power) await RefreshPower();
+                if (next == Page.Battery) await RefreshBattery();
                 if (next == Page.Sound) await RefreshSound(); // the volume keys may have been used
                 if (next == Page.System) { await RefreshSoftware(); await RefreshStartup(); }
                 if (next == Page.Laptop) { await RefreshLaptop(); await UpdateWifi(); }
@@ -371,9 +443,9 @@ namespace XpsControl
         void Heading(string text) { AddLabel(text, theme.Text, 10, true); }
         Label Note(string text) { return AddLabel(text, theme.Muted, 4); }
 
-        ChoiceRow<T> AddRow<T>(IEnumerable<KeyValuePair<T, string>> choices, Action<T> pick)
+        ChoiceRow<T> AddRow<T>(IEnumerable<KeyValuePair<T, string>> choices, Action<T> pick, int lines = 1)
         {
-            var row = new ChoiceRow<T>(theme, S(34), S(4), choices, pick);
+            var row = new ChoiceRow<T>(theme, S(34), S(4), choices, pick, lines);
             row.Panel.Width = RowWidth + S(4); // the last button's own gap
             into.Controls.Add(row.Panel);
             return row;
@@ -442,6 +514,7 @@ namespace XpsControl
             await Section("Thermal mode", Page.Modes, BuildThermal);
             await Section("Display", Page.Display, async () => problems.AddRange(await BuildDisplay()));
             await Section("Power", Page.Power, BuildPower);
+            await Section("Battery records", Page.Battery, BuildBattery);
             await Section("Sound", Page.Sound, BuildSound);
             await Section("Presence", Page.Laptop, BuildPresence);
             await Section("Touchpad", Page.Laptop, BuildTouchpad);
@@ -675,6 +748,7 @@ namespace XpsControl
                 bool inUse = Profile.Match(Profile.Read(hw)) == old;
                 var p = change(Profile.Parse(name, old.Save())); // a copy; null goes back to the original
                 hw.SetOption("Mode " + name, p == null ? null : p.Save());
+                hw.SetOption(Drain + name, null); // what was measured no longer describes this mode
                 Profile.Load(hw);
                 if (inUse) Profile.Named(name).Apply(hw);
             }, RefreshModes, name + " mode is saved.");
@@ -751,7 +825,7 @@ namespace XpsControl
         readonly LowBattery low = new LowBattery();
         ModeState beforeLow;
 
-        void WatchBattery() { alertTimer.Enabled = alertOn || lowLimit > 0; }
+        void WatchBattery() { alertTimer.Enabled = alertOn || lowLimit > 0 || measuring; }
 
         async void CheckBattery()
         {
@@ -1080,6 +1154,139 @@ namespace XpsControl
             Fit();
         }
 
+        // ---- Battery page ----
+
+        const string Drain = "Drain ", Measuring = "Compare modes";
+        Label lifeText;
+        Bars dayBars, appBars, modeBars;
+        ChoiceRow<int> periodRow;
+        Label appNote;
+        AppPowerList[] appPower;
+        double fullWh;
+        int period; // 0: the last day, 1: the last week
+        bool measuring, readingBattery;
+        DateTime batteryRead;
+        readonly DrainMeter meter = new DrainMeter();
+
+        Bars AddBars(float labels, float figures)
+        {
+            var b = new Bars(theme, scale, labels, figures) { Width = RowWidth };
+            into.Controls.Add(b);
+            return b;
+        }
+
+        static string Time(double hours) { int m = (int)Math.Round(hours * 60); return m >= 60 ? m / 60 + " h" + (m % 60 == 0 ? "" : " " + m % 60 + " min") : m + " min"; }
+        static string Wh(double v) { return Number(v, "0.0") + " Wh"; }
+
+        async Task BuildBattery()
+        {
+            Heading("How long it lasts");
+            lifeText = AddLabel("", theme.Muted);
+            Heading("The last 7 days on battery");
+            Note("In use, then asleep or off in gray.").Margin = new Padding(0, 0, 0, S(4));
+            dayBars = AddBars(0.24f, 0.3f);
+            Heading("What used it");
+            periodRow = AddRow(new[] { Choice(0, "Last 24 hours"), Choice(1, "Last 7 days") }, v => { period = v; ShowApps(); });
+            periodRow.Panel.Margin = new Padding(0, 0, 0, S(4));
+            appBars = AddBars(0.4f, 0.3f);
+            appNote = Note("");
+            Heading("Which mode lasts longest");
+            Note("While this is on, the app compares the battery once a minute as you work on battery. It depends on what you do, so give each mode a few hours.").Margin = new Padding(0, 0, 0, S(4));
+            measuring = await Run(() => hw.GetOption(Measuring)) != null;
+            AddSwitch("comparing the modes", measuring, () => hw.GetOption(Measuring) != null, on =>
+            {
+                hw.SetOption(Measuring, on ? "1" : null);
+                BeginInvoke((Action)(() => { measuring = on; WatchBattery(); Measure(); }));
+            });
+            WatchBattery();
+            modeBars = AddBars(0.24f, 0.46f);
+            modeBars.Margin = new Padding(0, S(6), 0, S(4));
+            AddRow(new[] { Choice(true, "Start the comparison over") }, v => Apply("Starting over", () => { foreach (var p in Profile.All) hw.SetOption(Drain + p.Name, null); }, ShowMeasured, "The comparison starts over."));
+            await ShowMeasured();
+            ShowApps();
+        }
+
+        async Task RefreshBattery()
+        {
+            if (modeBars == null) return;
+            await ShowMeasured();
+            if (readingBattery || (DateTime.Now - batteryRead).TotalMinutes < 5) return;
+            readingBattery = true;
+            Say("Reading Windows' battery records\u2026", false);
+            string problem = null;
+            // Not through the gate: it takes a few seconds, and the other controls should keep working.
+            try { ShowHistory(await Task.Run((Func<BatteryHistory>)hw.ReadBatteryHistory)); } catch (Exception e) { problem = e.Message; }
+            try { appPower = await Task.Run((Func<AppPowerList[]>)hw.ReadAppPower); } catch (Exception e) { problem = problem ?? e.Message; }
+            readingBattery = false;
+            if (problem == null) batteryRead = DateTime.Now;
+            ShowApps();
+            try { await ShowMeasured(); } catch (Exception e) { problem = problem ?? e.Message; }
+            Say(problem ?? "Ready.", problem != null);
+        }
+
+        void ShowHistory(BatteryHistory h)
+        {
+            if (h == null) { lifeText.Text = "Windows found no battery."; return; }
+            fullWh = h.Full;
+            var says = new List<string>();
+            if (h.Watts == null) says.Add("Not enough use on battery in the last 7 days to say.");
+            else says.Add("About " + Time(h.Full / h.Watts.Value) + " of use from a full battery, at " + Number(h.Watts, "0.0") + " W on average.");
+            if (h.SleepLoss != null) says.Add("Asleep or off, it loses about " + Number(h.SleepLoss, "0.0") + "% an hour.");
+            if (h.Uncounted >= 1) says.Add("Another " + Wh(h.Uncounted) + " went around restarts, where Windows did not keep proper time.");
+            string health = Readings.Health(h.Design * 1000, h.Full * 1000, h.Cycles);
+            if (health != null) says.Add(health + ".");
+            lifeText.Text = string.Join("\n", says);
+            dayBars.Show(h.Days.Select(d => new BarLine { Label = d.Day.ToString("ddd d MMM", CultureInfo.CurrentCulture), First = d.Used, Second = d.Asleep, Text = d.Used + d.Asleep < 0.05 ? "none" : Number(d.Used, "0.0") + " + " + Wh(d.Asleep) }));
+        }
+
+        void ShowApps()
+        {
+            const int Shown = 7;
+            periodRow.Select(period);
+            var now = appPower == null ? null : appPower[period];
+            if (now == null || now.Total <= 0) { appBars.Show(new BarLine[0]); appNote.Text = now == null ? "Not read yet." : "Windows has no use on battery on record for this time."; Fit(); return; }
+            Func<string, double, BarLine> line = (name, wh) => new BarLine { Label = name, First = wh, Text = Wh(wh) + ", " + Number(100 * wh / now.Total) + "%" };
+            var lines = now.Apps.Take(Shown).Select(a => line(a.Name, a.Wh)).ToList();
+            var rest = now.Apps.Skip(Shown).ToList();
+            if (rest.Count > 0) lines.Add(line(rest.Count + (rest.Count == 1 ? " other" : " others"), rest.Sum(a => a.Wh)));
+            appBars.Show(lines);
+            appNote.Text = "An app in front also counts the screen. Windows could not tie the other " + Number(100 * (1 - now.Known / now.Total)) + "% to any app.";
+            Fit();
+        }
+
+        async Task ShowMeasured()
+        {
+            var now = await Run(() => Profile.All.Select(p => ModeDrain.Parse(hw.GetOption(Drain + p.Name))).ToList());
+            modeBars.Show(now.Select((d, i) =>
+            {
+                double? lasts = d.Lasts(fullWh);
+                return new BarLine { Label = Profile.All[i].Name, First = lasts ?? 0, Text = lasts != null ? Time(lasts.Value) + ", from " + Time(d.Hours) : d.Hours > 0 ? Time(d.Hours) + " measured so far" : "not measured yet" };
+            }));
+            Fit();
+        }
+
+        /// <summary>Adds the last minute to the mode in use, if the owner turned the comparison on.</summary>
+        async void Measure()
+        {
+            if (!measuring) return;
+            try
+            {
+                bool added = await Run(() =>
+                {
+                    int? left = hw.ReadBatteryLeft();
+                    var mode = left == null ? null : Profile.Match(Profile.Read(hw));
+                    var more = meter.Step(DateTime.UtcNow, left, mode == null ? null : mode.Name);
+                    if (more == null) return false;
+                    var all = ModeDrain.Parse(hw.GetOption(Drain + mode.Name));
+                    all.Hours += more.Hours; all.Wh += more.Wh;
+                    hw.SetOption(Drain + mode.Name, all.Save());
+                    return true;
+                });
+                if (added && Visible && page == Page.Battery) await ShowMeasured();
+            }
+            catch (Exception e) { Say(e.Message, true); }
+        }
+
         // ---- Sound page ----
 
         SliderLine speakerLine, microphoneLine;
@@ -1256,6 +1463,21 @@ namespace XpsControl
             finally { checking = false; }
         }
 
+        FlowLayoutPanel releaseList;
+
+        async void CheckRelease()
+        {
+            Say("Asking GitHub\u2026", false);
+            try
+            {
+                string latest = await Task.Run((Func<string>)hw.LatestRelease);
+                bool newer = Versions.Newer(latest, App.Version);
+                Fill(releaseList, () => { if (newer) AddRow(new[] { Choice(AppRelease.Page, "Open the page for " + latest) }, OpenSite).Panel.Margin = new Padding(0, S(4), 0, 0); });
+                Say(latest == null ? "Nothing has been released on GitHub yet." : newer ? "Version " + latest + " is out." : "You have the newest version.", false);
+            }
+            catch (Exception e) { Say(e.Message, true); }
+        }
+
         /// <summary>Opens a web page through the desktop, so that the browser does not get this app's admin rights.</summary>
         void OpenSite(string address)
         {
@@ -1370,6 +1592,11 @@ namespace XpsControl
         async Task BuildApp()
         {
             bool auto = await Run(hw.ReadAutostart);
+            Heading("This app");
+            Note("You have version " + App.Version + ". Looking for a newer one goes online to GitHub, only when you click, and installs nothing.").Margin = new Padding(0, 0, 0, S(4));
+            AddRow(new[] { Choice(true, "Look for a newer version") }, v => CheckRelease());
+            releaseList = Column(Padding.Empty);
+            into.Controls.Add(releaseList);
             Heading("Start with Windows");
             Note("Installs this version in Program Files and starts it in the tray. After an update, click On again.").Margin = new Padding(0, 0, 0, S(4));
             AddSwitch("starting with Windows", auto, hw.ReadAutostart, hw.SetAutostart);

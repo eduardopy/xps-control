@@ -85,7 +85,7 @@ namespace XpsControl
         }
 
         /// <summary>A new folder that ordinary programs cannot write to, because this app runs as admin.</summary>
-        static string PrivateFolder()
+        public static string PrivateFolder()
         {
             var rights = new DirectorySecurity();
             rights.SetAccessRuleProtection(true, false);

@@ -170,6 +170,34 @@ namespace XpsControl
             Check("program found in a startup command", StartupApps.Program("\"C:\\A b\\c.exe\" /x") == @"C:\A b\c.exe" && StartupApps.Program(@"C:\A b\c.exe -q") == @"C:\A b\c.exe" && StartupApps.Program("%windir%\\y.exe") == windows + @"\y.exe" && StartupApps.Program("\"") == null && StartupApps.Program(null) == null);
             Check("store app names made readable", StartupApps.Readable("Microsoft.WindowsTerminal") == "Windows Terminal" && StartupApps.Readable("MSTeams") == "MSTeams");
             Check("Windows and driver helpers are not offered", StartupApps.IsWindows(windows + @"\System32\DriverStore\a.exe") && !StartupApps.IsWindows(windows + @"Apps\a.exe") && !StartupApps.IsWindows(null));
+            var report = new System.Xml.XmlDocument();
+            Func<string, string, string, double, int, string> entry = (day, power, kind, hours, mwh) => "<UsageEntry LocalTimestamp='" + day + "T10:00:00' Ac='" + power + "' EntryType='" + kind + "' Duration='" + (long)(hours * TimeSpan.TicksPerHour) + "' Discharge='" + mwh + "'/>";
+            report.LoadXml("<BatteryReport xmlns='x'><Batteries><Battery><DesignCapacity>52000</DesignCapacity><FullChargeCapacity>50000</FullChargeCapacity><CycleCount>3</CycleCount></Battery></Batteries><RecentUsage>" +
+                entry("2026-12-20", "0", "Active", 5, 9000) + entry("2026-12-27", "0", "Active", 2, 10000) + entry("2026-12-27", "0", "ConnectedStandby", 3, 1000) + entry("2026-12-27", "0", "Suspend", 7, 1500) + entry("2026-12-27", "1", "Active", 3, -9000) +
+                entry("2026-12-28", "0", "Suspend", 1, -500) + entry("2026-12-28", "0", "Active", 0.5, 2500) + entry("2026-12-28", "0", "Suspend", 0.36, 15960) + "<UsageEntry LocalTimestamp='2026-12-28T11:00:00' Ac='0' EntryType='Active' Duration='18446744073709502579' Discharge='40'/>" + entry("2026-12-28", "0", "Active", 9, 0) + "<UsageEntry LocalTimestamp='2026-12-28T12:00:00' Ac='0' EntryType='ReportGenerated' Duration='18446744073709502579' Discharge='0'/></RecentUsage></BatteryReport>");
+            var history = BatteryHistory.Parse(report, new DateTime(2026, 12, 28, 13, 0, 0), 7);
+            Check("battery report, unfinished and charging entries left out", Math.Abs(history.Uncounted - 16) < 0.001 && history.Full == 50 && history.Cycles == 3 && history.Days.Count == 7 && history.Days[6].Used == 2.5 && history.Days[5].Used == 10 && history.Days[5].Asleep == 2.5 && Math.Abs(history.Watts.Value - 5) < 0.001 && Math.Abs(history.SleepLoss.Value - 0.5) < 0.001);
+            report.LoadXml("<BatteryReport><Batteries/></BatteryReport>");
+            Check("battery report without a battery or without use", BatteryHistory.Parse(report, DateTime.Now, 7) == null && new BatteryHistory().Watts == null && new BatteryHistory().SleepLoss == null);
+            string energy = "AppId, TimeStamp, OnBattery, TotalEnergyConsumption\nUnknown, 2026-12-28T10:00:00.0000, TRUE, 3600000\nA, B, 2026-12-28T10:00:00.0000, TRUE, 7200000\na, b, 2026-12-22T10:00:00.0000, TRUE, 3600000\nA, B, 2026-12-28T10:00:00.0000, FALSE, 3600000\nshort, TRUE\n";
+            var use = AppPowerList.Parse(new System.IO.StringReader(energy), new[] { new DateTime(2026, 12, 28, 0, 0, 0, DateTimeKind.Utc), new DateTime(2026, 12, 21, 0, 0, 0, DateTimeKind.Utc) }, n => n == "Unknown" ? null : n);
+            Check("energy record per app and period", use[0].Total == 3 && use[0].Known == 2 && use[0].Apps.Count == 1 && use[1].Total == 4 && use[1].Apps.Count == 1 && use[1].Apps[0].Wh == 3);
+            bool refused = false; try { AppPowerList.Parse(new System.IO.StringReader("Something else"), new[] { DateTime.UtcNow }, n => n); } catch (HardwareException) { refused = true; }
+            Check("unknown energy record refused", refused);
+            Check("names in the energy record", AppNames.For("Unknown") == null && AppNames.For("System Interrupts") == "Windows itself" && AppNames.For(@"\Device\HarddiskVolume3\Windows\System32\svchost.exe [netsvcs] [wuauserv]") == "Windows itself" &&
+                AppNames.For("Microsoft.LockApp_10.0.1_neutral__cw5n1h2txyewy") == "Windows itself" && AppNames.For("Microsoft.WindowsTerminal_1.2.3_x64__8wekyb3d8bbwe") == "Windows Terminal" && AppNames.For(@"\Device\Nowhere9\Apps\some.tool.exe") == "some.tool" && AppNames.For(@"\Device\Nowhere9\Some-Tool-1.2.0.exe") == "Some-Tool");
+            var gauge = new DrainMeter(); var noon = new DateTime(2026, 12, 28, 12, 0, 0);
+            bool quietStart = gauge.Step(noon, 40000, "Quiet") == null; var minute = gauge.Step(noon.AddMinutes(1), 39900, "Quiet");
+            Check("a minute on battery is counted", quietStart && minute != null && Math.Abs(minute.Wh - 0.1) < 0.0001 && Math.Abs(minute.Hours - 1 / 60.0) < 0.0001);
+            Check("mode change, charger, sleep and jumps are not", gauge.Step(noon.AddMinutes(2), 39800, "Turbo") == null && gauge.Step(noon.AddMinutes(3), null, "Turbo") == null && gauge.Step(noon.AddMinutes(4), 39700, "Turbo") == null &&
+                gauge.Step(noon.AddMinutes(30), 39000, "Turbo") == null && gauge.Step(noon.AddMinutes(31), 30000, "Turbo") == null && gauge.Step(noon.AddMinutes(32), 30100, "Turbo") == null && gauge.Step(noon.AddMinutes(33), 30000, null) == null);
+            var drained = ModeDrain.Parse(new ModeDrain { Hours = 2.5, Wh = 12.5 }.Save());
+            Check("measured modes round trip", drained.Lasts(50) == 10 && ModeDrain.Parse(null).Lasts(50) == null && ModeDrain.Parse("x|1").Hours == 0 && ModeDrain.Parse("-1|1").Hours == 0 && new ModeDrain { Hours = 0.2, Wh = 1 }.Lasts(50) == null);
+            var state = new byte[32]; state[1] = 1; BitConverter.GetBytes(41000).CopyTo(state, 12);
+            bool counts = Readings.BatteryLeft(state) == 41000; state[0] = 1;
+            Check("battery left, only while on battery", counts && Readings.BatteryLeft(state) == null && Readings.BatteryLeft(null) == null);
+            const string Releases = "https://github.com/eduardopy/xps-control/releases";
+            Check("newest release from GitHub's address", AppRelease.Version(Releases + "/tag/v0.10.0") == "0.10.0" && AppRelease.Version(Releases) == null && AppRelease.Version(null) == null && AppRelease.Version("https://elsewhere.example/releases/tag/v9.0") == null && AppRelease.Version(Releases + "/tag/v1.0/more") == null && Versions.Newer("0.10.0", "0.9.0"));
             // Walk every limit to every other, checking each intermediate state Dell would see.
             bool legal = true;
             for (int from = 55; from <= 100; from++)

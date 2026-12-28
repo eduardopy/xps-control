@@ -258,7 +258,7 @@ namespace XpsControl
         /// <summary>Parts of Windows and of drivers, such as Windows Security and the sound helpers. Turning those off would only break something.</summary>
         public static bool IsWindows(string program) { return program != null && program.StartsWith(Environment.GetFolderPath(Environment.SpecialFolder.Windows) + @"\", StringComparison.OrdinalIgnoreCase); }
 
-        static string Title(string program, string otherwise)
+        public static string Title(string program, string otherwise)
         {
             try
             {

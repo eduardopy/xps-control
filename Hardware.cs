@@ -9,10 +9,13 @@ using Microsoft.Win32;
 
 // This app runs as admin, so no DLL may ever load from the app's own folder, where any program could have put it.
 [assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+[assembly: System.Reflection.AssemblyTitle("XPS Control")] // the name Windows shows for the program
+[assembly: System.Reflection.AssemblyProduct("XPS Control")]
+[assembly: System.Reflection.AssemblyVersion(XpsControl.App.Version)]
 
 namespace XpsControl
 {
-    static class App { public const string Version = "0.9.0"; }
+    static class App { public const string Version = "0.10.0"; }
 
     /// <summary>A failure whose message is fit to show to the user.</summary>
     class HardwareException : Exception { public HardwareException(string m) : base(m) { } }
@@ -102,6 +105,10 @@ namespace XpsControl
         void SetBoost(bool on);
         LiveState ReadLive();               // cheap enough to repeat every few seconds
         string ReadBatteryHealth();         // null: the battery does not say
+        int? ReadBatteryLeft();             // mWh; null: plugged in, or no battery
+        BatteryHistory ReadBatteryHistory(); // null: no battery. Takes a second or two, like the next one
+        AppPowerList[] ReadAppPower();      // the last day, then the last week. Windows gives it to admins only
+        string LatestRelease();             // goes online, so only when the owner asks. null: nothing released yet
         ColorTuning ReadTuning();           // null: no Intel driver with these controls
         void SetTuning(ColorTuning t);
         SoundState ReadSound();             // null: no sound device
@@ -241,6 +248,14 @@ namespace XpsControl
             if (b == null || b.Length < 32 || b[1] == 0) return null;
             int rate = BitConverter.ToInt32(b, 16);
             return rate == int.MinValue ? (double?)null : rate / 1000.0;
+        }
+
+        /// <summary>What is left in the battery, in mWh, from the same state; null while plugged in or without a battery.</summary>
+        public static int? BatteryLeft(byte[] b)
+        {
+            if (b == null || b.Length < 32 || b[0] != 0 || b[1] == 0) return null;
+            int left = BitConverter.ToInt32(b, 12);
+            return left <= 0 ? (int?)null : left;
         }
 
         public static string Health(double design, double full, int? cycles)
@@ -1633,6 +1648,16 @@ namespace XpsControl
             return Readings.Health(Convert.ToDouble(design), Convert.ToDouble(full), cycles == null ? (int?)null : Convert.ToInt32(cycles));
         }
 
+        public int? ReadBatteryLeft()
+        {
+            var b = new byte[32];
+            return CallNtPowerInformation(5, IntPtr.Zero, 0, b, 32) == 0 ? Readings.BatteryLeft(b) : null;
+        }
+
+        public BatteryHistory ReadBatteryHistory() { return BatteryRecords.History(7); }
+        public AppPowerList[] ReadAppPower() { return BatteryRecords.Apps(TimeSpan.FromDays(1), TimeSpan.FromDays(7)); }
+        public string LatestRelease() { return AppRelease.Latest(); }
+
         // ---- Sound ----
 
         public SoundState ReadSound() { return Sound.Read(); }
@@ -1819,6 +1844,14 @@ namespace XpsControl
             Try("Brightness", () => Number(ReadBrightness()));
             Try("Modes", () => string.Join("; ", Profile.All.Select(p => p.Name + ": " + p.Note)));
             Try("Battery", () => ReadBatteryHealth() ?? "not reported");
+            Try("Battery report, 7 days", () =>
+            {
+                var h = ReadBatteryHistory();
+                Func<double, string> n = v => v.ToString("0.0", CultureInfo.InvariantCulture);
+                return h == null ? "no battery" : n(h.Full) + " of " + n(h.Design) + " Wh, in use " + n(h.Used) + " Wh in " + n(h.UsedHours) + " h, asleep or off " + n(h.Asleep) + " Wh in " + n(h.AsleepHours) + " h, around restarts " + n(h.Uncounted) + " Wh";
+            });
+            // Only totals: which apps the owner uses is nobody else's business.
+            Try("Energy record, 1 and 7 days", () => string.Join("; ", ReadAppPower().Select(p => p.Apps.Count + " apps, " + p.Known.ToString("0.0", CultureInfo.InvariantCulture) + " of " + p.Total.ToString("0.0", CultureInfo.InvariantCulture) + " Wh")));
             Try("Temperature zone names", () => string.Join("; ", QueryIfPresent(Wmi, "SELECT InstanceName, Temperature FROM EsifDeviceInformation").Select(z => z["InstanceName"] + "=" + z["Temperature"])));
             Try("Temperature zones", () => string.Join("; ", QueryIfPresent(Wmi, "SELECT * FROM EsifDeviceInformation").Select(z => z["Temperature"] + "")));
             foreach (string name in new[] { "KeyboardIllumination", "KbdBacklightTimeoutAc", "KbdBacklightTimeoutBatt", "FnLock" })
@@ -1989,6 +2022,23 @@ namespace XpsControl
         public int? ReadBrightness() { return brightness; }
         public void SetBrightness(int percent) { Wait(); brightness = percent; }
         public string ReadBatteryHealth() { return Readings.Health(52000, 50400, 31); }
+        public int? Left = 40000; // tests drain it
+        public int? ReadBatteryLeft() { return Charger ? null : Left; }
+        public BatteryHistory ReadBatteryHistory()
+        {
+            Wait();
+            var h = new BatteryHistory { Design = 52, Full = 50.4, Cycles = 31, Used = 71.5, UsedHours = 10.4, Asleep = 9.8, AsleepHours = 61 };
+            double[] used = { 11.2, 6.1, 0, 14.8, 9.3, 18.6, 11.5 }, asleep = { 1.9, 1.2, 0, 1.6, 0.9, 2.4, 1.8 };
+            for (int i = 0; i < 7; i++) h.Days.Add(new BatteryDay { Day = DateTime.Today.AddDays(i - 6), Used = used[i], Asleep = asleep[i] });
+            return h;
+        }
+        public AppPowerList[] ReadAppPower()
+        {
+            Wait();
+            Func<double, AppPowerList> list = part => new AppPowerList { Total = 21 * part, Apps = new[] { "Microsoft Edge", "Windows itself", "Demo Studio with a rather long name", "Teams", "Demo Player", "Demo Mail", "Demo Notes", "Demo Sync", "Demo Chat" }.Select((n, i) => new AppPower { Name = n, Wh = 5.2 * part / (i + 1) }).ToList() };
+            return new[] { list(1), list(4.2) };
+        }
+        public string LatestRelease() { Wait(); return "0.99.0"; }
         readonly HashSet<SoftwareGroup> asleep = new HashSet<SoftwareGroup>();
         public SoftwareState ReadSoftware(SoftwareGroup g) { bool p = asleep.Contains(g), dell = g == SoftwareGroup.Dell; return new SoftwareState { Services = dell ? 4 : 1, Running = p ? 0 : dell ? 4 : 1, Programs = p ? 0 : dell ? 17 : 4, Megabytes = p ? 0 : dell ? 1145 : 270, Paused = p }; }
         public void PauseSoftware(SoftwareGroup g) { Wait(); asleep.Add(g); }
