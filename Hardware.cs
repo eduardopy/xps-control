@@ -15,7 +15,7 @@ using Microsoft.Win32;
 
 namespace XpsControl
 {
-    static class App { public const string Version = "0.11.1"; }
+    static class App { public const string Version = "0.12.0"; }
 
     /// <summary>A failure whose message is fit to show to the user.</summary>
     class HardwareException : Exception { public HardwareException(string m) : base(m) { } }
@@ -2080,7 +2080,7 @@ namespace XpsControl
         {
             uint v;
             if (plan.TryGetValue(s.Title + pluggedIn, out v)) return v;
-            v = s == PlanSetting.Cooling ? (pluggedIn ? 1u : 0u) : s.BatteryOnly ? 30u : s.Title.Contains("minutes") ? (pluggedIn ? 600u : 180u) : s.Title.StartsWith("Wi-Fi") ? (pluggedIn ? 0u : 2u) : 1u; // as the DX13260 came
+            v = s == PlanSetting.Cooling ? (pluggedIn ? 1u : 0u) : s.BatteryOnly ? 30u : s.Title.EndsWith("after") ? (pluggedIn ? 600u : 180u) : s.Title.StartsWith("Wi-Fi") ? (pluggedIn ? 0u : 2u) : 1u; // as the DX13260 came
             return v;
         }
         public void SetPlanSetting(PlanSetting s, bool pluggedIn, uint value) { Wait(); plan[s.Title + pluggedIn] = value; }

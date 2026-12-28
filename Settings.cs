@@ -17,7 +17,7 @@ namespace XpsControl
 
         static readonly Guid Buttons = new Guid("4f971e89-eebd-4455-a8de-9e59040e7347");
 
-        static string Minutes(uint seconds) { return seconds == 0 ? "Never" : seconds % 60 == 0 ? seconds / 60 + "" : seconds + " s"; }
+        static string Minutes(uint seconds) { return seconds == 0 ? "Never" : seconds % 60 == 0 ? seconds / 60 + " min" : seconds + " s"; }
         static string ButtonAction(uint v) { return Pick(v, "Nothing", "Sleep", "Hibernate", "Shut down", "Screen off"); }
         static string Pick(uint v, params string[] names) { return v < names.Length ? names[v] : v.ToString(CultureInfo.InvariantCulture); }
 
@@ -31,11 +31,11 @@ namespace XpsControl
         {
             Cooling,
             new PlanSetting { Title = "Wi-Fi power saving", Group = new Guid("19cbb8fa-5279-450e-9fac-8a3d5fedd0c1"), Id = new Guid("12bbebe6-58d6-4636-95bb-3217ef867c1a"), usual = new uint[] { 0, 1, 2, 3 }, name = v => Pick(v, "Off (fastest)", "Low", "Medium", "High") },
-            new PlanSetting { Title = "Turn off the screen after (minutes)", Group = new Guid("7516b95f-f776-4464-8c53-06167f40cc99"), Id = new Guid("3c0bc021-c8a8-4e07-a973-6b14cbcb2b7e"), usual = new uint[] { 60, 180, 300, 600, 900, 1800, 0 }, name = Minutes },
-            new PlanSetting { Title = "Sleep after (minutes)", Group = new Guid("238c9fa8-0aad-41ed-83f4-97be242c8f20"), Id = new Guid("29f6c1db-86da-48c5-9fdb-f2b67b1f44da"), usual = new uint[] { 180, 300, 600, 900, 1800, 3600, 0 }, name = Minutes },
+            new PlanSetting { Title = "Screen off after", Group = new Guid("7516b95f-f776-4464-8c53-06167f40cc99"), Id = new Guid("3c0bc021-c8a8-4e07-a973-6b14cbcb2b7e"), usual = new uint[] { 60, 180, 300, 600, 900, 1800, 0 }, name = Minutes },
+            new PlanSetting { Title = "Sleep after", Group = new Guid("238c9fa8-0aad-41ed-83f4-97be242c8f20"), Id = new Guid("29f6c1db-86da-48c5-9fdb-f2b67b1f44da"), usual = new uint[] { 180, 300, 600, 900, 1800, 3600, 0 }, name = Minutes },
             new PlanSetting { Title = "Closing the lid", Group = Buttons, Id = new Guid("5ca83367-6e45-459f-a27b-476b1d01c936"), usual = new uint[] { 0, 1, 2, 3 }, name = ButtonAction },
             new PlanSetting { Title = "Power button", Group = Buttons, Id = new Guid("7648efa3-dd9c-4e3e-b566-50f929386280"), usual = new uint[] { 0, 1, 2, 3 }, name = ButtonAction },
-            new PlanSetting { Title = "Energy saver turns on below", BatteryOnly = true, Group = new Guid("de830923-a562-41af-a086-e3a2c6bad2da"), Id = new Guid("e69653ca-cf7f-4f05-aa73-cb833fa90ad4"), usual = new uint[] { 0, 20, 30, 50, 100 }, name = v => v == 0 ? "Never" : v == 100 ? "Always" : v + "%" }
+            new PlanSetting { Title = "Energy saver turns on at", BatteryOnly = true, Group = new Guid("de830923-a562-41af-a086-e3a2c6bad2da"), Id = new Guid("e69653ca-cf7f-4f05-aa73-cb833fa90ad4"), usual = new uint[] { 0, 20, 30, 50, 100 }, name = v => v == 0 ? "Never" : v == 100 ? "Always" : v + "%" }
         };
 
         public string Name(uint value) { return name(value); }

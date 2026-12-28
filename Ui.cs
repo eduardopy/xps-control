@@ -12,281 +12,7 @@ using Microsoft.Win32;
 
 namespace XpsControl
 {
-    class Theme
-    {
-        public Color Back, Button, Text, Muted, Accent, OnAccent, Error;
-        public static readonly Theme Dark = new Theme { Back = C(0x1C1C1E), Button = C(0x2E2E32), Text = C(0xF2F2F2), Muted = C(0xA8A8AE), Accent = C(0x4C9FFF), OnAccent = C(0x071A30), Error = C(0xFF8A80) };
-        public static readonly Theme Light = new Theme { Back = C(0xF5F5F7), Button = C(0xE2E2E7), Text = C(0x1B1B1D), Muted = C(0x5C5C63), Accent = C(0x0A5FC4), OnAccent = Color.White, Error = C(0xB3261E) };
-        static Color C(int rgb) { return Color.FromArgb(255, Color.FromArgb(rgb)); }
-        public static Theme FromWindows()
-        {
-            object v = Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme", 0);
-            return v is int && (int)v == 1 ? Light : Dark;
-        }
-
-        public static GraphicsPath Round(RectangleF r, float radius)
-        {
-            float d = radius * 2;
-            var p = new GraphicsPath();
-            p.AddArc(r.X, r.Y, d, d, 180, 90); p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
-            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90); p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
-            p.CloseFigure();
-            return p;
-        }
-    }
-
-    /// <summary>A flat button with rounded corners. To the keyboard and to screen readers it is still a normal button.</summary>
-    class RoundButton : Button
-    {
-        readonly Theme theme; readonly float radius;
-        bool over, down, lit;
-        public RoundButton(Theme theme, float radius)
-        {
-            this.theme = theme; this.radius = radius;
-            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
-        }
-
-        /// <summary>Whether this is the current setting.</summary>
-        public bool Lit { get { return lit; } set { lit = value; AccessibleDescription = value ? "Current setting" : ""; Invalidate(); } }
-
-        protected override void OnMouseEnter(EventArgs e) { over = true; Invalidate(); base.OnMouseEnter(e); }
-        protected override void OnMouseLeave(EventArgs e) { over = down = false; Invalidate(); base.OnMouseLeave(e); }
-        protected override void OnMouseDown(MouseEventArgs e) { down = true; Invalidate(); base.OnMouseDown(e); }
-        protected override void OnMouseUp(MouseEventArgs e) { down = false; Invalidate(); base.OnMouseUp(e); }
-
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            var g = e.Graphics;
-            g.Clear(theme.Back);
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            Color fill = lit ? theme.Accent : theme.Button;
-            if (down) fill = ControlPaint.Dark(fill, 0.02f); else if (over) fill = ControlPaint.Light(fill, 0.15f);
-            using (var path = Theme.Round(new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), radius))
-            {
-                using (var brush = new SolidBrush(fill)) g.FillPath(brush, path);
-                if (Focused && ShowFocusCues) using (var pen = new Pen(theme.Text, Math.Max(1, radius / 4))) g.DrawPath(pen, path);
-            }
-            TextRenderer.DrawText(g, Text, Font, ClientRectangle, lit ? theme.OnAccent : theme.Text,
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
-        }
-    }
-
-    /// <summary>A row of buttons of which one is the current setting.</summary>
-    class ChoiceRow<T>
-    {
-        public readonly TableLayoutPanel Panel;
-        readonly Dictionary<T, RoundButton> buttons = new Dictionary<T, RoundButton>();
-
-        public ChoiceRow(Theme theme, int height, int gap, IEnumerable<KeyValuePair<T, string>> choices, Action<T> pick, int lines = 1)
-        {
-            var list = choices.ToList();
-            int across = (list.Count + lines - 1) / lines;
-            Panel = new TableLayoutPanel { Height = height * lines + gap * (lines - 1), ColumnCount = across, RowCount = lines, Margin = Padding.Empty };
-            for (int i = 0; i < across; i++) Panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f / across));
-            for (int i = 0; lines > 1 && i < lines; i++) Panel.RowStyles.Add(new RowStyle(SizeType.Absolute, height + (i < lines - 1 ? gap : 0)));
-            foreach (var c in list)
-            {
-                bool last = Panel.Controls.Count >= across * (lines - 1);
-                var b = new RoundButton(theme, height / 6f) { Text = c.Value, Dock = DockStyle.Fill, Margin = new Padding(0, 0, gap, last ? 0 : gap) };
-                b.Click += (s, e) => pick(c.Key);
-                buttons[c.Key] = b;
-                Panel.Controls.Add(b);
-            }
-        }
-
-        public void Select(T value, bool known = true)
-        {
-            foreach (var b in buttons) b.Value.Lit = known && EqualityComparer<T>.Default.Equals(b.Key, value);
-        }
-    }
-
-    /// <summary>One live figure with a graph of the last two minutes. The readings are kept in memory only.</summary>
-    class Tile : Control
-    {
-        const int Keep = 60;
-        readonly Theme theme; readonly Font small, large; readonly float scale;
-        readonly List<double> points = new List<double>();
-        string value = "–"; double top;
-
-        /// <summary>Top is the reading that fills the graph; 0 fits it to the highest one shown.</summary>
-        public Tile(Theme theme, Font font, float scale, string title, double top)
-        {
-            this.theme = theme; this.scale = scale; this.top = top; Text = title; TabStop = false;
-            small = new Font(font.FontFamily, 11 * scale, GraphicsUnit.Pixel);
-            large = new Font(font.FontFamily, 14 * scale, FontStyle.Bold, GraphicsUnit.Pixel);
-            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
-            SetStyle(ControlStyles.Selectable, false);
-        }
-
-        public void Add(double? reading, string text, double? newTop = null)
-        {
-            if (newTop != null) top = newTop.Value;
-            if (reading != null) { points.Add(reading.Value); if (points.Count > Keep) points.RemoveAt(0); }
-            value = reading == null ? "–" : text;
-            AccessibleName = Text + " " + (reading == null ? "not available" : text);
-            Invalidate();
-        }
-
-        public void Restart() { points.Clear(); }
-
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            var g = e.Graphics;
-            g.Clear(theme.Back);
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            var box = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
-            using (var path = Theme.Round(box, 6 * scale))
-            {
-                using (var brush = new SolidBrush(theme.Button)) g.FillPath(brush, path);
-                if (points.Count > 1)
-                {
-                    double high = top > 0 ? top : Math.Max(1, points.Max() * 1.2);
-                    float graph = Height * 0.42f, stepX = box.Width / (Keep - 1), x0 = box.Right - stepX * (points.Count - 1);
-                    var line = points.Select((p, i) => new PointF(x0 + stepX * i, box.Bottom - 1 - (float)(Math.Max(0, Math.Min(1, p / high)) * graph))).ToList();
-                    var area = line.Concat(new[] { new PointF(box.Right, box.Bottom), new PointF(x0, box.Bottom) }).ToArray();
-                    g.SetClip(path);
-                    using (var brush = new SolidBrush(Color.FromArgb(50, theme.Accent))) g.FillPolygon(brush, area);
-                    using (var pen = new Pen(theme.Accent, 1.5f * scale)) g.DrawLines(pen, line.ToArray());
-                    g.ResetClip();
-                }
-            }
-            int pad = (int)(8 * scale);
-            const TextFormatFlags Flags = TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis;
-            TextRenderer.DrawText(g, Text, small, new Rectangle(pad, (int)(5 * scale), Width - 2 * pad, (int)(16 * scale)), theme.Muted, Flags);
-            TextRenderer.DrawText(g, value, large, new Rectangle(pad, (int)(20 * scale), Width - 2 * pad, (int)(20 * scale)), theme.Text, Flags);
-        }
-    }
-
-    /// <summary>One line of a list with bars. Second follows First in a quieter color.</summary>
-    class BarLine { public string Label, Text; public double First, Second; }
-
-    /// <summary>A label, a thin bar and the figure itself on each line, all to the same scale.</summary>
-    class Bars : Control
-    {
-        readonly Theme theme; readonly float scale, labels, figures;
-        List<BarLine> lines = new List<BarLine>();
-
-        /// <summary>Labels and figures are the parts of the width that the two columns of text take.</summary>
-        public Bars(Theme theme, float scale, float labels, float figures)
-        {
-            this.theme = theme; this.scale = scale; this.labels = labels; this.figures = figures; TabStop = false; Margin = Padding.Empty; Height = 0;
-            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
-            SetStyle(ControlStyles.Selectable, false);
-        }
-
-        int Line { get { return (int)(22 * scale); } }
-
-        public void Show(IEnumerable<BarLine> now)
-        {
-            lines = now.ToList();
-            Height = Line * lines.Count;
-            AccessibleName = string.Join("; ", lines.Select(l => l.Label + ": " + l.Text));
-            Invalidate();
-        }
-
-        /// <summary>Square where the bar starts, rounded where it ends.</summary>
-        void Bar(Graphics g, Color color, float x, float y, float width, float height, bool end)
-        {
-            if (width <= 0) return;
-            using (var brush = new SolidBrush(color))
-            {
-                float r = Math.Min(height / 2, width / 2);
-                if (!end || width < 3 * scale) { g.FillRectangle(brush, x, y, Math.Max(width, scale), height); return; }
-                using (var p = new GraphicsPath())
-                {
-                    p.AddLine(x, y, x + width - r, y);
-                    p.AddArc(x + width - 2 * r, y, 2 * r, 2 * r, 270, 90); p.AddArc(x + width - 2 * r, y + height - 2 * r, 2 * r, 2 * r, 0, 90);
-                    p.AddLine(x + width - r, y + height, x, y + height);
-                    p.CloseFigure();
-                    g.FillPath(brush, p);
-                }
-            }
-        }
-
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            var g = e.Graphics;
-            g.Clear(theme.Back);
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            const TextFormatFlags Flags = TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter;
-            int left = (int)(Width * labels), right = (int)(Width * figures), gap = (int)(8 * scale);
-            float room = Width - left - right - gap, high = 8 * scale, space = 2 * scale;
-            double most = lines.Count == 0 ? 0 : lines.Max(l => l.First + l.Second);
-            for (int i = 0; i < lines.Count; i++)
-            {
-                var l = lines[i]; int y = i * Line;
-                TextRenderer.DrawText(g, l.Label, Font, new Rectangle((int)(3 * scale), y, left - gap, Line), theme.Text, Flags); // in line with the other labels
-                TextRenderer.DrawText(g, l.Text, Font, new Rectangle(Width - right, y, right, Line), theme.Muted, Flags | TextFormatFlags.Right);
-                if (most <= 0) continue;
-                float first = (float)(l.First / most * (room - space)), second = (float)(l.Second / most * (room - space)), top = y + (Line - high) / 2;
-                Bar(g, theme.Accent, left, top, first, high, second <= 0);
-                Bar(g, theme.Muted, left + (first > 0 ? first + space : 0), top, second, high, true);
-            }
-        }
-    }
-
-    /// <summary>The short message near the bottom of the screen when a mode changes. It never takes the keyboard or a click.</summary>
-    class Popup : Form
-    {
-        readonly Theme theme; readonly float scale; readonly Font small, large;
-        readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 1800 };
-        string title = "", note = "";
-
-        public Popup(Theme theme, Font font, float scale)
-        {
-            this.theme = theme; this.scale = scale;
-            small = new Font(font.FontFamily, 13 * scale, GraphicsUnit.Pixel);
-            large = new Font(font.FontFamily, 20 * scale, FontStyle.Bold, GraphicsUnit.Pixel);
-            FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; StartPosition = FormStartPosition.Manual; AutoScaleMode = AutoScaleMode.None;
-            BackColor = theme.Button; Opacity = 0.96; Text = "XPS Control message";
-            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer, true);
-            timer.Tick += (s, e) => { timer.Stop(); Hide(); };
-        }
-
-        protected override bool ShowWithoutActivation { get { return true; } }
-
-        protected override CreateParams CreateParams
-        {
-            get
-            {
-                const int TopMost = 0x8, ClickThrough = 0x20, ToolWindow = 0x80, NoActivate = 0x8000000;
-                var p = base.CreateParams;
-                p.ExStyle |= TopMost | ClickThrough | ToolWindow | NoActivate;
-                return p;
-            }
-        }
-
-        /// <summary>Does without the message when Windows will not let it draw, such as behind the lock screen or an admin prompt.</summary>
-        public void Say(string newTitle, string newNote)
-        {
-            try { Draw(newTitle, newNote); }
-            catch (OutOfMemoryException) { Hide(); } // what .NET calls any refusal to draw
-            catch (ExternalException) { Hide(); }
-        }
-
-        void Draw(string newTitle, string newNote)
-        {
-            title = newTitle; note = newNote;
-            int width = Math.Max(TextRenderer.MeasureText(title, large).Width, TextRenderer.MeasureText(note, small).Width) + (int)(48 * scale);
-            var a = Screen.PrimaryScreen.WorkingArea;
-            Size = new Size(Math.Min(width, a.Width - 40), (int)(76 * scale));
-            Location = new Point(a.Left + (a.Width - Width) / 2, a.Bottom - Height - (int)(60 * scale));
-            using (var path = Theme.Round(new RectangleF(0, 0, Width, Height), 12 * scale)) Region = new Region(path);
-            timer.Stop(); timer.Start();
-            if (!Visible) Show();
-            Invalidate();
-        }
-
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            const TextFormatFlags Flags = TextFormatFlags.HorizontalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis;
-            e.Graphics.Clear(theme.Button);
-            TextRenderer.DrawText(e.Graphics, title, large, new Rectangle(0, (int)(12 * scale), Width, (int)(30 * scale)), theme.Text, Flags);
-            TextRenderer.DrawText(e.Graphics, note, small, new Rectangle(0, (int)(44 * scale), Width, (int)(22 * scale)), theme.Muted, Flags);
-        }
-    }
-
-    enum Page { Home, Modes, Display, Power, Battery, Sound, Laptop, System }
+    enum Page { Home, Battery, Display, Devices, Apps, Settings }
 
     /// <summary>Everything the Display page shows, read together because one change can move several of them.</summary>
     class DisplayState
@@ -313,58 +39,63 @@ namespace XpsControl
     class MainForm : Form
     {
         readonly IHardware hw;
-        readonly Theme theme = Theme.FromWindows();
-        readonly float scale;
-        readonly FlowLayoutPanel body, column;
-        readonly Panel view; // the part that scrolls when a page is taller than the screen; the page buttons stay put
-        readonly Dictionary<Page, FlowLayoutPanel> pages = new Dictionary<Page, FlowLayoutPanel>();
-        readonly ChoiceRow<Page> tabs;
-        readonly Label status, header;
+        readonly Kit kit;
+        readonly Theme theme;
+        readonly Panel rail, view; // the page buttons, and the part that scrolls
+        readonly Dictionary<Page, Stack> pages = new Dictionary<Page, Stack>();
+        readonly Dictionary<Page, NavButton> nav = new Dictionary<Page, NavButton>();
+        readonly Dictionary<Page, string> titles = new Dictionary<Page, string>
+        {
+            { Page.Home, "Home" }, { Page.Battery, "Battery and sleep" }, { Page.Display, "Display" }, { Page.Devices, "Sound and devices" }, { Page.Apps, "Apps and updates" }, { Page.Settings, "Settings" }
+        };
+        readonly Words title, header;
+        readonly Toast toast;
         readonly Popup popup;
         readonly NotifyIcon tray;
         readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 2000 };
         readonly System.Windows.Forms.Timer alertTimer = new System.Windows.Forms.Timer { Interval = 60000 }; // runs only if the owner turned on the alert, Quiet at low battery or the comparison of modes
         readonly SemaphoreSlim gate = new SemaphoreSlim(1, 1); // one hardware call at a time
         readonly ChargeAlert alert = new ChargeAlert();
-        FlowLayoutPanel into; // where the next label or row goes
+        Stack on, into; // the page being built, and where the next row goes
         Page page = Page.Home;
-        bool exiting, started, startHidden, polling;
+        bool exiting, started, ready, startHidden, polling;
 
-        int S(int px) { return (int)Math.Round(px * scale); }
+        int S(int px) { return kit.S(px); }
 
         public MainForm(IHardware hw, float? forcedScale, bool startHidden)
         {
             this.hw = hw; this.startHidden = startHidden;
-            using (var g = CreateGraphics()) scale = forcedScale ?? g.DpiX / 96f;
-            Font = new Font("Segoe UI", S(13), FontStyle.Regular, GraphicsUnit.Pixel);
-            Text = "XPS Control"; BackColor = theme.Back; ForeColor = theme.Text;
+            float scale;
+            using (var g = Graphics.FromHwnd(IntPtr.Zero)) scale = forcedScale ?? g.DpiX / 96f;
+            theme = Theme.FromWindows(); kit = new Kit(theme, scale);
+            Font = kit.Text; Text = "XPS Control"; BackColor = theme.Back; ForeColor = theme.Text;
             FormBorderStyle = FormBorderStyle.FixedSingle; MaximizeBox = false; MinimizeBox = false;
             ShowInTaskbar = false; StartPosition = FormStartPosition.Manual; AutoScaleMode = AutoScaleMode.None;
             Icon = MakeIcon();
-            popup = new Popup(theme, Font, scale);
+            popup = new Popup(kit);
 
-            body = Column(new Padding(S(16), S(10), S(12), S(12)));
-            Controls.Add(body);
-            into = body;
-            header = AddLabel(hw.Model, theme.Muted);
-            view = new Panel { AutoScroll = true, Margin = Padding.Empty };
+            rail = new Panel { BackColor = theme.Rail };
+            title = new Words(kit, titles[page], kit.Title, theme.Text, Kit.OneLine | TextFormatFlags.VerticalCenter);
+            header = new Words(kit, "", kit.Small, theme.Muted, Kit.OneLine | TextFormatFlags.VerticalCenter | TextFormatFlags.Right);
+            view = new Panel { AutoScroll = true, BackColor = theme.Back };
             view.HandleCreated += (s, e) => { if (theme == Theme.Dark) SetWindowTheme(view.Handle, "DarkMode_Explorer", null); }; // a dark scroll bar
-            column = Column(Padding.Empty);
-            view.Controls.Add(column);
-            body.Controls.Add(view);
-            foreach (Page p in Enum.GetValues(typeof(Page)))
+            toast = new Toast(kit);
+            Controls.Add(toast); Controls.Add(rail); Controls.Add(title); Controls.Add(header); Controls.Add(view);
+            var names = new[] { "Home", "Battery", "Display", "Devices", "Apps", "Settings" };
+            var glyphs = new[] { Glyph.Home, Glyph.Battery, Glyph.Display, Glyph.Devices, Glyph.Apps, Glyph.Settings };
+            foreach (Page each in Enum.GetValues(typeof(Page)))
             {
-                pages[p] = Column(Padding.Empty);
-                pages[p].Visible = p == Page.Home;
-                column.Controls.Add(pages[p]);
+                var p = each;
+                nav[p] = new NavButton(kit, names[(int)p], glyphs[(int)p], () => ShowPage(p));
+                rail.Controls.Add(nav[p]);
+                pages[p] = new Stack(kit) { Visible = p == Page.Home, Padding = new Padding(0, 0, 0, S(16)) };
+                view.Controls.Add(pages[p]);
             }
-            status = AddLabel("Reading the laptop…", theme.Muted, 10);
-            // At the bottom, so that they stay put: the window grows upwards from the taskbar.
-            tabs = AddRow(new[] { Choice(Page.Home, "Home"), Choice(Page.Modes, "Modes"), Choice(Page.Display, "Display"), Choice(Page.Power, "Power"), Choice(Page.Battery, "Battery"), Choice(Page.Sound, "Sound"), Choice(Page.Laptop, "Laptop"), Choice(Page.System, "System") }, ShowPage, 2);
-            tabs.Panel.Margin = new Padding(0, S(6), 0, 0);
-            tabs.Select(Page.Home);
+            nav[Page.Home].Lit = true;
+            kit.Changed = Fit;
+            toast.Busy("Reading the laptop\u2026");
 
-            tray = new NotifyIcon { Icon = Icon, Text = "XPS Control", Visible = true, ContextMenuStrip = new ContextMenuStrip() };
+            tray = new NotifyIcon { Icon = Icon, Text = "XPS Control", Visible = true, ContextMenuStrip = kit.Menu() };
             tray.ContextMenuStrip.Items.Add("Open", null, (s, e) => Open());
             tray.ContextMenuStrip.Items.Add("Exit", null, (s, e) => { exiting = true; Close(); });
             tray.ContextMenuStrip.Opening += (s, e) => { menuTimer.Start(); RefreshMenu(); };
@@ -378,6 +109,7 @@ namespace XpsControl
             VisibleChanged += (s, e) => { timer.Enabled = Visible; foreach (var t in tiles) t.Restart(); }; // nothing is read while the window is hidden
             alertTimer.Tick += (s, e) => { CheckBattery(); Measure(); };
             Load += (s, e) => Start();
+            Place();
         }
 
         readonly System.Windows.Forms.Timer leaving = new System.Windows.Forms.Timer { Interval = 150 }; // Windows needs a moment to settle on the next window
@@ -396,13 +128,10 @@ namespace XpsControl
             return id != System.Diagnostics.Process.GetCurrentProcess().Id;
         }
 
-        static FlowLayoutPanel Column(Padding padding) { return new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoSize = true, Margin = Padding.Empty, Padding = padding }; }
-
         async void Start()
         {
             if (started) return;
             started = true;
-            Fit();
             await Build();
         }
 
@@ -425,79 +154,164 @@ namespace XpsControl
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
-            int dark = theme == Theme.Dark ? 1 : 0;
+            int dark = theme == Theme.Dark ? 1 : 0, bar = ColorTranslator.ToWin32(theme.Rail);
             DwmSetWindowAttribute(Handle, 20, ref dark, 4); // a title bar to match; older Windows versions just refuse
+            DwmSetWindowAttribute(Handle, 35, ref bar, 4);
         }
 
-        async void ShowPage(Page next)
+        protected override bool ProcessCmdKey(ref Message msg, Keys key)
         {
-            page = next;
-            body.SuspendLayout();
-            foreach (var p in pages) p.Value.Visible = p.Key == next;
-            body.ResumeLayout();
-            view.AutoScrollPosition = Point.Empty;
-            tabs.Select(next);
+            if (key == Keys.Escape) { Hide(); return true; }
+            return base.ProcessCmdKey(ref msg, key);
+        }
+
+        // ---- The window: always the same size, with the page buttons on the left ----
+
+        int Wide { get { return S(404); } }
+
+        void Place()
+        {
+            int side = S(16), edge = Math.Max(S(18), SystemInformation.VerticalScrollBarWidth + 2), left = S(68); // the scroll bar fits beside the page, so nothing moves when it appears
+            var a = Screen.PrimaryScreen.WorkingArea;
+            ClientSize = new Size(left + side + Wide + edge, Math.Min(S(620), a.Height - S(60)));
+            Location = new Point(a.Right - Width - S(10), a.Bottom - Height - S(10));
+            int high = ClientSize.Height, top = S(50);
+            rail.SetBounds(0, 0, left, high);
+            foreach (var n in nav) n.Value.SetBounds(S(6), n.Key == Page.Settings ? high - S(60) : S(8) + (int)n.Key * S(56), S(56), S(52));
+            title.SetBounds(left + side, S(10), S(170), S(32));
+            header.SetBounds(left + side + S(170), S(12), Wide - S(170), S(32));
+            view.SetBounds(left + side, top, Wide + edge, high - top);
+            toast.Within = new Rectangle(left, 0, ClientSize.Width - left, high);
             Fit();
-            if (!started) return;
+        }
+
+        /// <summary>Lays out the page that is showing. The others wait until they are opened.</summary>
+        void Fit()
+        {
+            var p = pages[page];
+            var size = new Size(Wide, p.HeightFor(Wide));
+            if (p.Size != size) p.Size = size;
+            p.Arrange();
+        }
+
+        void ShowPage(Page next)
+        {
+            if (next != page)
+            {
+                view.SuspendLayout();
+                view.AutoScrollPosition = Point.Empty;
+                nav[page].Lit = false; nav[next].Lit = true;
+                var old = pages[page];
+                page = next;
+                Fit();
+                pages[next].Location = Point.Empty; pages[next].Visible = true; old.Visible = false;
+                title.Text = titles[next];
+                view.ResumeLayout(true);
+            }
+            ReadPage();
+        }
+
+        /// <summary>Reads again what the page shows, because Windows, a key or another app may have changed it.</summary>
+        async void ReadPage()
+        {
+            if (!ready) return;
             try
             {
-                if (next == Page.Home) await Poll();
-                if (next == Page.Display) await RefreshDisplay(); // the brightness keys may have been used
-                if (next == Page.Power) await RefreshPower();
-                if (next == Page.Battery) await RefreshBattery();
-                if (next == Page.Sound) await RefreshSound(); // the volume keys may have been used
-                if (next == Page.System) { await RefreshSoftware(); await RefreshStartup(); }
-                if (next == Page.Laptop) { await RefreshLaptop(); await UpdateWifi(); }
+                if (page == Page.Home) { await Poll(); await RefreshModes(); await RefreshQuick(); }
+                else if (page == Page.Battery) { await RefreshPower(); await RefreshBattery(); }
+                else if (page == Page.Display) await RefreshDisplay();
+                else if (page == Page.Devices) { await RefreshSound(); await RefreshDevices(); await RefreshWifi(); }
+                else if (page == Page.Apps) { await RefreshSoftware(); await RefreshStartup(); }
+                else await RefreshModes();
             }
             catch (Exception e) { Say(e.Message, true); }
         }
 
-        int RowWidth { get { return S(400); } }
+        // ---- Building blocks ----
 
-        Label AddLabel(string text, Color color, int top = 0, bool bold = false)
+        /// <summary>Starts a new group. The next rows go into it.</summary>
+        void Group(string caption = null)
         {
-            var l = new Label { Text = text, ForeColor = color, AutoSize = true, MaximumSize = new Size(RowWidth, 0), Margin = new Padding(0, S(top), 0, S(4)), UseMnemonic = false };
-            if (bold) l.Font = new Font(Font, FontStyle.Bold);
-            into.Controls.Add(l);
-            return l;
+            if (caption != null) on.Controls.Add(new Words(kit, caption, kit.Strong, theme.Text) { Margin = new Padding(S(2), on.Controls.Count == 0 ? S(2) : S(16), 0, S(7)) });
+            into = new Card(kit) { Margin = new Padding(0, caption == null && on.Controls.Count > 0 ? S(8) : 0, 0, 0) };
+            on.Controls.Add(into);
         }
 
-        void Heading(string text) { AddLabel(text, theme.Text, 10, true); }
-        Label Note(string text) { return AddLabel(text, theme.Muted, 4); }
+        Row AddRow(string name, Control box, string hint = null) { var r = new Row(kit, name, box, hint); into.Controls.Add(r); return r; }
 
-        ChoiceRow<T> AddRow<T>(IEnumerable<KeyValuePair<T, string>> choices, Action<T> pick, int lines = 1)
+        Words AddNote(string text, int below = 8)
         {
-            var row = new ChoiceRow<T>(theme, S(34), S(4), choices, pick, lines);
-            row.Panel.Width = RowWidth + S(4); // the last button's own gap
-            into.Controls.Add(row.Panel);
-            return row;
+            var w = new Words(kit, text, kit.Small, theme.Muted) { Margin = new Padding(S(10), S(4), S(10), S(below)) };
+            into.Controls.Add(w);
+            return w;
+        }
+
+        /// <summary>The main choice of a group, over its whole width.</summary>
+        IPick<T> AddBig<T>(string name, IEnumerable<KeyValuePair<T, string>> choices, Action<T> pick)
+        {
+            var s = new Segments<T>(kit, name, choices, pick, true) { Margin = new Padding(S(8), S(6), S(8), S(6)) };
+            into.Controls.Add(s);
+            return s;
+        }
+
+        /// <summary>A row with a few short choices next to each other, or with a menu when they would not fit.</summary>
+        IPick<T> AddChoice<T>(string name, IEnumerable<KeyValuePair<T, string>> choices, Action<T> pick, string hint = null, bool menu = false)
+        {
+            var all = choices.ToList();
+            int room = Wide - S(4) - S(20) - S(12) - Kit.Wide(name, kit.Text) - (hint == null ? 0 : S(20));
+            bool fits = !menu && all.Count <= 4 && Segments<T>.Natural(kit, all.Select(c => c.Value)) <= room;
+            Control box = fits ? (Control)new Segments<T>(kit, name, all, pick, false) : new Picker<T>(kit, all, pick);
+            AddRow(name, box, hint);
+            return (IPick<T>)box;
+        }
+
+        Switch AddSwitch(string name, Action<bool> set, Func<Task> refresh, string hint = null)
+        {
+            var s = new Switch(kit, v => Apply(name, () => set(v), refresh, name + (v ? " is on." : " is off."))) { Text = name };
+            AddRow(name, s, hint);
+            return s;
+        }
+
+        /// <summary>A switch that is read and written on its own.</summary>
+        async Task<Switch> AddOption(string name, Func<bool> read, Action<bool> set, string hint = null)
+        {
+            Switch s = null;
+            bool now = await Run(read);
+            s = AddSwitch(name, set, async () => s.Put(await Run(read)), hint);
+            s.Put(now);
+            return s;
+        }
+
+        Slider AddSlider(string name, int min, int max, string unit, Action<int> apply, string hint = null)
+        {
+            var s = new Slider(kit, min, max, unit, apply);
+            AddRow(name, s, hint);
+            return s;
+        }
+
+        Row AddButton(string name, string button, Action press, string hint = null)
+        {
+            var b = new PushButton(kit, button, press);
+            var r = AddRow(name, b, hint);
+            b.AccessibleName = name + ": " + button;
+            return r;
+        }
+
+        void AddLink(string name, Action press, string glyph = Glyph.Outside) { into.Controls.Add(new LinkRow(kit, name, glyph, press)); }
+        void AddWindows(string name, string target) { AddLink(name, () => OpenWindows(target)); }
+
+        Stack AddList() { var s = new Stack(kit) { BackColor = into.BackColor }; into.Controls.Add(s); return s; }
+
+        /// <summary>Replaces what a list shows.</summary>
+        void Fill(Stack list, Action add)
+        {
+            var before = into;
+            foreach (var c in list.Controls.Cast<Control>().ToList()) c.Dispose();
+            into = list;
+            try { add(); } finally { into = before; Fit(); }
         }
 
         static KeyValuePair<T, string> Choice<T>(T k, string v) { return new KeyValuePair<T, string>(k, v); }
-
-        /// <summary>An Off and On row for a setting that is simply on or off.</summary>
-        void AddSwitch(string what, bool now, Func<bool> read, Action<bool> set, string off = "Off", string on = "On")
-        {
-            ChoiceRow<bool> row = null;
-            row = AddRow(new[] { Choice(false, off), Choice(true, on) }, v => Apply("Changing " + what, () => set(v), async () => row.Select(await Run(read)),
-                char.ToUpper(what[0]) + what.Substring(1) + (v ? " is on." : " is off.")));
-            row.Select(now);
-        }
-
-        /// <summary>One line: what it is on the left, Off and On on the right.</summary>
-        ChoiceRow<bool> AddToggle(string label, Action<bool> set, Func<Task> refresh)
-        {
-            var row = new ChoiceRow<bool>(theme, S(28), S(4), new[] { Choice(false, "Off"), Choice(true, "On") }, on => Apply("Changing it", () => set(on), refresh, label + (on ? ": on." : ": off.")));
-            foreach (Control b in row.Panel.Controls) b.AccessibleName = label + ", " + b.Text;
-            row.Panel.Dock = DockStyle.Fill;
-            var line = new TableLayoutPanel { ColumnCount = 2, RowCount = 1, Width = RowWidth + S(4), Height = S(28), Margin = new Padding(0, S(2), 0, S(2)) };
-            line.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 70)); line.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 30));
-            line.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            line.Controls.Add(new Label { Text = label, Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft, Margin = Padding.Empty, AutoEllipsis = true, UseMnemonic = false });
-            line.Controls.Add(row.Panel);
-            into.Controls.Add(line);
-            return row;
-        }
 
         async Task<T> Run<T>(Func<T> work)
         {
@@ -508,7 +322,7 @@ namespace XpsControl
         /// <summary>Applies a change, then shows what the laptop now reports, whether or not the change worked.</summary>
         async void Apply(string what, Action change, Func<Task> refresh, string done = null)
         {
-            Say(done == null ? "Applying " + what + "…" : what + "…", false);
+            toast.Busy(what + "\u2026");
             string error = null;
             try { await Run(() => { change(); return 0; }); }
             catch (Exception e) { error = e.Message; }
@@ -516,42 +330,43 @@ namespace XpsControl
             Say(error ?? done ?? what + " is set.", error != null);
         }
 
-        void Say(string text, bool error) { status.Text = text; status.ForeColor = error ? theme.Error : theme.Muted; Fit(); }
+        void Say(string text, bool error) { toast.Say(text, error); }
 
         async Task Build()
         {
             var problems = new List<string>();
             Func<string, Page, Func<Task>, Task> Section = async (name, where, add) =>
             {
-                into = pages[where];
+                on = pages[where];
                 try { await add(); } catch (Exception e) { problems.Add(name + ": " + e.Message); }
                 Fit();
             };
-            into = pages[Page.Home];
-            BuildTiles();
+            on = pages[Page.Home];
+            BuildTiles(); Fit();
             await Section("Modes", Page.Home, BuildModes);
-            await Section("Battery", Page.Home, BuildCharge);
-            await Section("Mode editor", Page.Modes, BuildEditor);
-            await Section("Automatic modes", Page.Modes, BuildAutomatic);
-            await Section("Thermal mode", Page.Modes, BuildThermal);
-            await Section("Display", Page.Display, async () => problems.AddRange(await BuildDisplay()));
-            await Section("Power", Page.Power, BuildPower);
+            await Section("Dell thermal mode", Page.Home, BuildThermal);
+            await Section("Brightness and sound", Page.Home, BuildQuick);
             await Section("Battery records", Page.Battery, BuildBattery);
-            await Section("Sound", Page.Sound, BuildSound);
-            await Section("Presence", Page.Laptop, BuildPresence);
-            await Section("Touchpad", Page.Laptop, BuildTouchpad);
-            await Section("Wi-Fi", Page.Laptop, BuildWifi);
-            await Section("Updates", Page.System, BuildUpdates);
-            await Section("Background software", Page.System, BuildSoftware);
-            await Section("Startup apps", Page.System, BuildStartup);
-            await Section("Windows suggestions", Page.System, BuildSuggestions);
-            await Section("This app", Page.System, BuildApp);
-            into = pages[Page.System];
-            BuildShortcuts();
-            Say(problems.Count == 0 ? "Ready." : string.Join("\n", problems), problems.Count > 0);
+            await Section("Charging", Page.Battery, BuildCharge);
+            await Section("Power", Page.Battery, BuildPower);
+            await Section("Battery use", Page.Battery, BuildUse);
+            await Section("Display", Page.Display, async () => problems.AddRange(await BuildDisplay()));
+            await Section("Sound", Page.Devices, BuildSound);
+            await Section("Touchpad", Page.Devices, BuildTouchpad);
+            await Section("Wi-Fi", Page.Devices, BuildWifi);
+            await Section("Presence", Page.Devices, BuildPresence);
+            await Section("Background software", Page.Apps, BuildSoftware);
+            await Section("Updates", Page.Apps, BuildUpdates);
+            await Section("Startup apps", Page.Apps, BuildStartup);
+            await Section("Windows suggestions", Page.Apps, BuildSuggestions);
+            await Section("Mode editor", Page.Settings, BuildEditor);
+            await Section("Automatic modes", Page.Settings, BuildAutomatic);
+            await Section("This app", Page.Settings, BuildApp);
+            ready = true;
+            if (problems.Count == 0) toast.Clear(); else Say(string.Join("\n", problems), true);
             SystemEvents.PowerModeChanged += PowerChanged;
             FollowCharger();
-            await Poll();
+            ReadPage();
         }
 
         // ---- Home: live figures ----
@@ -561,19 +376,14 @@ namespace XpsControl
 
         void BuildTiles()
         {
-            var grid = new TableLayoutPanel { ColumnCount = 3, RowCount = 2, Width = RowWidth + S(4), Height = 2 * S(64), Margin = new Padding(0, S(4), 0, 0) };
-            for (int i = 0; i < 3; i++) grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f / 3));
-            for (int i = 0; i < 2; i++) grid.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
-            foreach (var t in new[] { Choice("CPU", 100), Choice("Warmest sensor", 100), Choice("Battery", 0), Choice("Graphics", 100), Choice("Memory", 0), Choice("Download", 0) })
+            var grid = new Boxes(kit, 3, S(78));
+            foreach (var t in new[] { Tuple.Create("CPU", 100), Tuple.Create("Warmest sensor", 100), Tuple.Create("Battery", 0), Tuple.Create("Graphics", 100), Tuple.Create("Memory", 0), Tuple.Create("Download", 0) })
             {
-                var tile = new Tile(theme, Font, scale, t.Key, t.Value) { Dock = DockStyle.Fill, Margin = new Padding(0, 0, S(4), S(4)) };
-                tiles.Add(tile);
-                grid.Controls.Add(tile);
+                var tile = new Tile(kit, t.Item1, t.Item2);
+                tiles.Add(tile); grid.Controls.Add(tile);
             }
-            into.Controls.Add(grid);
+            on.Controls.Add(grid);
         }
-
-        static KeyValuePair<string, double> Choice(string title, int top) { return new KeyValuePair<string, double>(title, top); }
 
         static string Number(double? v, string format = "0") { return v == null ? "" : v.Value.ToString(format, CultureInfo.CurrentCulture); }
 
@@ -623,7 +433,7 @@ namespace XpsControl
                 (minutes > 0 ? Dot + (minutes >= 60 ? minutes / 60 + " h " : "") + minutes % 60 + " min left" : "");
         }
 
-        void ShowHeader() { string battery = BatteryLine(); if (battery != null) header.Text = hw.Model + Dot + battery; }
+        void ShowHeader() { header.Text = BatteryLine() ?? hw.Model; }
 
         // ---- The menu of the tray icon ----
 
@@ -708,37 +518,76 @@ namespace XpsControl
 
         // ---- Home: modes and refresh rate ----
 
-        ChoiceRow<string> modeRow;
-        ChoiceRow<int> rateRow;
-        ChoiceRow<bool> homeBoost;
-        Label boostNote;
-        Label modeNote;
+        IPick<string> modeRow;
+        readonly List<IPick<int>> rateRows = new List<IPick<int>>(); // on Home and on the Display page
+        Switch homeBoost;
+        Words modeNote;
+        Stack modeCard, quickCard;
         readonly List<ToolStripMenuItem> modeItems = new List<ToolStripMenuItem>();
 
         async Task BuildModes()
         {
             var now = await Run(() => { Profile.Load(hw); return Profile.Read(hw); });
-            Heading("Mode");
-            modeRow = AddRow(Profile.All.Select(p => Choice(p.Name, p.Name)), ApplyMode);
-            modeNote = Note("");
-            if (now.Boost != null)
-            {
-                Heading("CPU boost");
-                homeBoost = AddRow(new[] { Choice(false, "Off"), Choice(true, "On") }, on => Apply("CPU boost", () => hw.SetBoost(on), RefreshModes, "CPU boost is " + (on ? "on" : "off") + (hw.PluggedIn ? " while plugged in." : " on battery.")));
-                boostNote = Note("");
-            }
-            if (now.Screen != null)
-            {
-                Heading("Screen refresh rate");
-                var rates = RefreshRules.Choices(now.Screen).Select(r => Choice(r, r + " Hz"));
-                var first = new List<KeyValuePair<int, string>> { Choice(0, "Auto") };
-                if (now.Screen.CanBeDynamic) first.Add(Choice(RefreshState.Dynamically, "Dynamic"));
-                rateRow = AddRow(first.Concat(rates), hz => Apply(hz == 0 ? "Auto refresh rate" : hz < 0 ? "Dynamic refresh rate" : hz + " Hz", () => hw.SetRefresh(hz), RefreshModes));
-                Note("Auto: " + now.Screen.Rates.Max() + " Hz plugged in, " + RefreshRules.Everyday(now.Screen.Rates) + " Hz on battery." +
-                    (now.Screen.CanBeDynamic ? " Dynamic: " + RefreshRules.Everyday(now.Screen.Rates) + " Hz, faster while you scroll or draw." : ""));
-            }
+            Group();
+            var row = AddBig("Mode", Profile.All.Select(p => Choice(p.Name, p.Name)), ApplyMode);
+            modeNote = AddNote("");
+            modeCard = into;
+            Group(); quickCard = into;
+            if (now.Boost != null) homeBoost = AddSwitch("CPU boost", on => hw.SetBoost(on), RefreshModes, " ");
+            AddRates(now.Screen, RefreshModes);
             BuildMenu(now);
+            modeRow = row;
             ShowModes(now);
+        }
+
+        void AddRates(RefreshState screen, Func<Task> refresh)
+        {
+            if (screen == null) return;
+            int everyday = RefreshRules.Everyday(screen.Rates);
+            var first = new List<KeyValuePair<int, string>> { Choice(0, "Auto") };
+            if (screen.CanBeDynamic) first.Add(Choice(RefreshState.Dynamically, "Dynamic"));
+            rateRows.Add(AddChoice("Refresh rate", first.Concat(RefreshRules.Choices(screen).Select(r => Choice(r, r + " Hz"))),
+                hz => Apply(hz == 0 ? "Auto refresh rate" : hz < 0 ? "Dynamic refresh rate" : hz + " Hz", () => hw.SetRefresh(hz), refresh),
+                "Auto: " + screen.Rates.Max() + " Hz plugged in, " + everyday + " Hz on battery." + (screen.CanBeDynamic ? "\nDynamic: " + everyday + " Hz, faster while you scroll or draw." : "")));
+        }
+
+        async Task BuildThermal()
+        {
+            var now = await Run(hw.ReadThermal);
+            if (now == null || modeCard == null) return;
+            into = modeCard;
+            var all = new[] { Choice(Thermal.Quiet, "Quiet"), Choice(Thermal.Cool, "Cool"), Choice(Thermal.Balanced, "Balanced"), Choice(Thermal.Performance, "Ultra") };
+            var names = all.Where(c => (now.Supported & c.Key) != 0).ToList();
+            IPick<Thermal> row = null;
+            row = AddChoice("Dell thermal mode", names, m => Apply(names.First(n => n.Key == m).Value + " thermal mode", () => hw.SetThermal(m), async () => row.Put((await Run(hw.ReadThermal)).Current)), "How Dell's firmware runs the fan. Separate from the mode above.");
+            row.Put(now.Current);
+        }
+
+        // ---- Home: brightness and sound, the same settings as on their own pages ----
+
+        readonly List<Slider> brightnessBars = new List<Slider>(), volumeBars = new List<Slider>();
+        readonly List<Switch> microphoneMutes = new List<Switch>();
+
+        async Task BuildQuick()
+        {
+            if (quickCard == null) Group(); else into = quickCard;
+            if (await Run(hw.ReadBrightness) != null) AddBrightness(RefreshQuick);
+            var sound = await Run(hw.ReadSound);
+            if (sound != null && sound.Speakers != null) AddVolume();
+            if (sound != null && sound.Microphone != null) AddMicrophoneMute();
+            await RefreshQuick();
+        }
+
+        void AddBrightness(Func<Task> refresh) { brightnessBars.Add(AddSlider("Brightness", 0, 100, "%", v => Apply(v + "% brightness", () => hw.SetBrightness(v), refresh))); }
+        void AddVolume() { volumeBars.Add(AddSlider("Volume", 0, 100, "%", v => Apply("Volume " + v + "%", () => hw.SetVolume(false, v), RefreshSound))); }
+        void AddMicrophoneMute() { microphoneMutes.Add(AddSwitch("Mute microphone", on => hw.SetMute(true, on), RefreshSound)); }
+
+        void ShowBrightness(int? now) { foreach (var b in brightnessBars) b.Put(now ?? 0, now != null); }
+
+        async Task RefreshQuick()
+        {
+            if (brightnessBars.Count > 0) ShowBrightness(await Run(hw.ReadBrightness));
+            await RefreshSound();
         }
 
         /// <summary>Sets a mode and remembers it for the current power source.</summary>
@@ -773,20 +622,21 @@ namespace XpsControl
         {
             if (modeRow == null) return; // still being built
             var mode = Profile.Match(now);
-            modeRow.Select(mode == null ? "" : mode.Name, mode != null);
+            modeRow.Put(mode == null ? "" : mode.Name, mode != null);
             int? hz = mode == null ? null : mode.RateFor(now.Screen);
             modeNote.Text = mode == null ? "Your own mix of settings. Pick a mode to replace it." : mode.NoteWith(now.Boost) + (hz == null ? "." : ", " + hz + " Hz.");
-            if (rateRow != null && now.Screen != null) rateRow.Select(now.Screen.Auto ? 0 : now.Screen.Dynamic ? RefreshState.Dynamically : now.Screen.Current);
+            int set = now.Screen == null ? 0 : now.Screen.Auto ? 0 : now.Screen.Dynamic ? RefreshState.Dynamically : now.Screen.Current;
+            if (now.Screen != null) foreach (var r in rateRows) r.Put(set);
             foreach (var item in modeItems) item.Checked = mode != null && (string)item.Tag == mode.Name;
             if (homeBoost != null)
             {
-                homeBoost.Select(now.Boost == true, now.Boost != null);
-                boostNote.Text = "Picking a mode also sets this: " + string.Join(", ", Profile.All.Select(p => p.Name + (p.Boost == null ? " leaves it" : p.Boost.Value ? " on" : " off"))) + ". You can switch it here afterwards. Off is cooler and quieter, but much slower.";
+                homeBoost.Put(now.Boost == true, now.Boost != null);
+                ((Row)homeBoost.Parent).Hint = "Lets the CPU run faster when it is needed. Off is cooler and quieter, but much slower.\n\nPicking a mode also sets this: " +
+                    string.Join(", ", Profile.All.Select(p => p.Name + (p.Boost == null ? " leaves it" : p.Boost.Value ? " on" : " off"))) + ". You can switch it here afterwards.";
             }
             if (boostItem != null) { boostItem.Checked = now.Boost == true; boostItem.Text = "CPU boost: " + (now.Boost == true ? "on" : "off"); }
             if (rateItem != null && now.Screen != null)
             {
-                int set = now.Screen.Auto ? 0 : now.Screen.Dynamic ? RefreshState.Dynamically : now.Screen.Current;
                 rateItem.Text = "Refresh rate: " + RateName(set);
                 foreach (ToolStripMenuItem item in rateItem.DropDownItems) item.Checked = (int)item.Tag == set;
             }
@@ -832,122 +682,194 @@ namespace XpsControl
             if (e.Mode != Microsoft.Win32.PowerModes.Suspend && IsHandleCreated) BeginInvoke((Action)FollowCharger);
         }
 
-        // ---- Modes page: what each mode does ----
+        // ---- Battery page: how long it lasts ----
 
-        string editing = "Balanced";
-        ChoiceRow<string> editRow;
-        ChoiceRow<Guid> powerRow;
-        ChoiceRow<int> boostRow; // -1: leave it alone
-        ChoiceRow<ScreenRate> screenRow;
+        /// <summary>Where a mode's measurements are kept: as the mode is, then with boost switched on or off afterwards, which makes a big difference.</summary>
+        static string[] DrainSlots(string mode) { return new[] { Drain + mode, Drain + mode + BoostOn, Drain + mode + BoostOff }; }
 
-        async Task BuildEditor()
+        const string BoostOn = ", boost on", BoostOff = ", boost off", Drain = "Drain ", Measuring = "Compare modes", AppHours = "App list hours";
+        Stat lastsStat, healthStat, asleepStat;
+        Words lifeNote, appNote;
+        Bars dayBars, appBars, modeBars;
+        IPick<int> periodRow;
+        Row readRow;
+        AppPowerList[] appPower;
+        double fullWh;
+        int period; // 0: the last day, 1: the last week
+        bool measuring, readingBattery;
+        DateTime appsRead; int appHours = 24;
+        readonly DrainMeter meter = new DrainMeter();
+
+        Bars AddBars(float labels, float figures)
         {
-            var now = await Run(() => Profile.Read(hw));
-            var mode = Profile.Match(now);
-            if (mode != null) editing = mode.Name;
-            Heading("Choose a mode to edit");
-            editRow = AddRow(Profile.All.Select(p => Choice(p.Name, p.Name)), name => { editing = name; ShowEditor(); });
-            Heading("Windows power mode");
-            powerRow = AddRow(new[] { Choice(PowerModes.Efficiency, "Efficiency"), Choice(PowerModes.Balanced, "Balanced"), Choice(PowerModes.Performance, "Performance") }, v => Edit(p => { p.Power = v; return p; }));
-            if (now.Boost != null)
+            var b = new Bars(kit, labels, figures) { Margin = new Padding(S(10), S(4), S(10), S(4)) };
+            into.Controls.Add(b);
+            return b;
+        }
+
+        static string Time(double hours) { int m = (int)Math.Round(hours * 60); return m >= 60 ? m / 60 + " h" + (m % 60 == 0 ? "" : " " + m % 60 + " min") : m + " min"; }
+
+        static string Wh(double v) { return Number(v, "0.0") + " Wh"; }
+
+        Task BuildBattery()
+        {
+            var grid = new Boxes(kit, 3, S(72));
+            lastsStat = new Stat(kit, "Full battery lasts"); healthStat = new Stat(kit, "Health"); asleepStat = new Stat(kit, "Asleep or off");
+            grid.Controls.Add(lastsStat); grid.Controls.Add(healthStat); grid.Controls.Add(asleepStat);
+            on.Controls.Add(grid);
+            lifeNote = new Words(kit, "", kit.Small, theme.Muted) { Margin = new Padding(S(2), S(8), 0, 0) };
+            on.Controls.Add(lifeNote);
+            return Task.FromResult(0);
+        }
+
+        async Task BuildUse()
+        {
+            Group("What used the battery");
+            periodRow = AddBig("Show", new[] { Choice(0, "Last 24 hours"), Choice(1, "Last 7 days") }, v => { period = v; ShowApps(); });
+            appBars = AddBars(0.4f, 0.3f);
+            appNote = AddNote("");
+            readRow = AddButton("App list", "Read now", async () => { try { await RefreshBattery(true); } catch (Exception e) { Say(e.Message, true); } }, "Reading it is the slowest thing the app does, a few seconds. An app in front also counts the screen.");
+            int.TryParse(await Run(() => hw.GetOption(AppHours)), out appHours);
+            if (appHours != 1 && appHours != 12) appHours = 24;
+            IPick<int> often = null;
+            often = AddChoice("Read the list", new[] { Choice(24, "Once a day"), Choice(12, "Twice a day"), Choice(1, "Every hour") }, v => Apply("Saving", () => hw.SetOption(AppHours, v == 24 ? null : v.ToString(CultureInfo.InvariantCulture)), () => { appHours = v; often.Put(v); return Task.FromResult(0); }, "Saved."), "At most this often, and only when you open this page.", true);
+            often.Put(appHours);
+
+            Group("Last 7 days on battery");
+            AddNote("In use, then asleep or off in gray.", 2);
+            dayBars = AddBars(0.25f, 0.3f);
+
+            Group("Which mode lasts longest");
+            measuring = await Run(() => hw.GetOption(Measuring)) != null;
+            await AddOption("Compare the modes", () => hw.GetOption(Measuring) != null, on =>
             {
-                Heading("CPU boost");
-                boostRow = AddRow(new[] { Choice(-1, "Leave as it is"), Choice(0, "Off"), Choice(1, "On") }, v => Edit(p => { p.Boost = v < 0 ? (bool?)null : v == 1; return p; }));
+                hw.SetOption(Measuring, on ? "1" : null);
+                BeginInvoke((Action)(() => { measuring = on; WatchBattery(); Measure(); }));
+            }, "While this is on, the app checks the battery once a minute as you work on battery. It depends on what you do, so give each mode a few hours.");
+            WatchBattery();
+            modeBars = AddBars(0.42f, 0.42f);
+            AddButton("Forget what was measured", "Start over", () => Apply("Starting over", () => { foreach (string slot in Profile.All.SelectMany(p => DrainSlots(p.Name))) hw.SetOption(slot, null); }, ShowMeasured, "The comparison starts over."));
+            await ShowMeasured();
+            ShowApps();
+        }
+
+        async Task RefreshBattery(bool appsToo = false)
+        {
+            if (modeBars == null) return;
+            await ShowMeasured();
+            if (readingBattery) return;
+            readingBattery = true;
+            string problem = null;
+            // Not through the gate: it takes a few seconds, and the other controls should keep working.
+            try { ShowHistory(await Task.Run((Func<BatteryHistory>)hw.ReadBatteryHistory)); } catch (Exception e) { problem = e.Message; }
+            bool apps = appsToo || appPower == null || BatteryRecords.Due(appsRead, appHours, DateTime.Now);
+            if (apps)
+            {
+                readRow.Sub = "Reading\u2026";
+                try { appPower = await Task.Run((Func<AppPowerList[]>)hw.ReadAppPower); appsRead = DateTime.Now; } catch (Exception e) { problem = problem ?? e.Message; }
             }
-            if (now.Screen != null)
+            readingBattery = false;
+            ShowApps();
+            try { await ShowMeasured(); } catch (Exception e) { problem = problem ?? e.Message; }
+            if (problem != null) Say(problem, true);
+        }
+
+        void ShowHistory(BatteryHistory h)
+        {
+            if (h == null) { lifeNote.Text = "Windows found no battery."; return; }
+            fullWh = h.Full;
+            if (h.Watts == null) lastsStat.Show(null, "not enough use yet"); else lastsStat.Show(Time(h.Full / h.Watts.Value), "at " + Number(h.Watts, "0.0") + " W on average");
+            if (h.Design > 0 && h.Full > 0) healthStat.Show(Math.Min(100, Math.Round(100 * h.Full / h.Design)) + "%", h.Cycles > 0 ? h.Cycles + (h.Cycles == 1 ? " cycle" : " cycles") : ""); else healthStat.Show(null, "");
+            kit.Tip(healthStat, h.Design > 0 ? "Holds " + Number(h.Full, "0.0") + " of the " + Number(h.Design, "0.0") + " Wh it was made for." : "");
+            if (h.SleepLoss == null) asleepStat.Show(null, "not enough time yet"); else asleepStat.Show("\u2212" + Number(h.SleepLoss, "0.0") + "%", "an hour");
+            lifeNote.Text = h.Uncounted >= 1 ? "Another " + Wh(h.Uncounted) + " went around restarts, where Windows did not keep proper time." : "";
+            dayBars.Show(h.Days.Select(d => new BarLine { Label = d.Day.ToString("ddd d MMM", CultureInfo.CurrentCulture), First = d.Used, Second = d.Asleep, Text = d.Used + d.Asleep < 0.05 ? "none" : Number(d.Used, "0.0") + " + " + Wh(d.Asleep) }));
+        }
+
+        string ReadAt() { return "Read " + (appsRead.Date == DateTime.Today ? "today" : appsRead.ToString("ddd d MMM", CultureInfo.CurrentCulture)) + " at " + appsRead.ToString("t", CultureInfo.CurrentCulture) + "."; }
+
+        void ShowApps()
+        {
+            const int Shown = 7;
+            periodRow.Put(period);
+            var now = appPower == null ? null : appPower[period];
+            readRow.Sub = now == null ? "Not read yet." : ReadAt();
+            if (now == null || now.Total <= 0) { appBars.Show(new BarLine[0]); appNote.Text = now == null ? "" : "Windows has no use on battery on record for this time."; return; }
+            Func<string, double, BarLine> line = (name, wh) => new BarLine { Label = name, First = wh, Text = Wh(wh) + ", " + Number(100 * wh / now.Total) + "%" };
+            var lines = now.Apps.Take(Shown).Select(a => line(a.Name, a.Wh)).ToList();
+            var rest = now.Apps.Skip(Shown).ToList();
+            if (rest.Count > 0) lines.Add(line(rest.Count + (rest.Count == 1 ? " other" : " others"), rest.Sum(a => a.Wh)));
+            appBars.Show(lines);
+            appNote.Text = "Windows could not tie the other " + Number(100 * (1 - now.Known / now.Total)) + "% to any app.";
+        }
+
+        async Task ShowMeasured()
+        {
+            var now = await Run(() => Profile.All.SelectMany(p => DrainSlots(p.Name)).Select(slot => Tuple.Create(slot, ModeDrain.Parse(hw.GetOption(slot)))).ToList());
+            modeBars.Show(now.Where(m => m.Item2.Hours > 0 || !(m.Item1.EndsWith(BoostOn) || m.Item1.EndsWith(BoostOff))).Select(m =>
             {
-                Heading("Refresh rate");
-                screenRow = AddRow(new[] { Choice(ScreenRate.Keep, "Leave as it is"), Choice(ScreenRate.Everyday, RefreshRules.Everyday(now.Screen.Rates) + " Hz"), Choice(ScreenRate.Highest, now.Screen.Rates.Max() + " Hz") }, v => Edit(p => { p.Screen = v; return p; }));
+                var d = m.Item2; double? lasts = d.Lasts(fullWh);
+                return new BarLine { Label = m.Item1.Substring(Drain.Length), First = lasts ?? 0, Text = lasts != null ? Time(lasts.Value) + ", from " + Time(d.Hours) : d.Hours > 0 ? Time(d.Hours) + " measured so far" : "not measured yet" };
+            }));
+            Fit();
+        }
+
+        /// <summary>Adds the last minute to the mode in use, if the owner turned the comparison on.</summary>
+        async void Measure()
+        {
+            if (!measuring) return;
+            try
+            {
+                bool added = await Run(() =>
+                {
+                    int? left = hw.ReadBatteryLeft();
+                    var state = left == null ? null : Profile.Read(hw); var mode = state == null ? null : Profile.Match(state);
+                    string slot = mode == null ? null : DrainSlots(mode.Name)[state.Boost == null || state.Boost == (mode.Boost ?? true) ? 0 : state.Boost.Value ? 1 : 2];
+                    var more = meter.Step(DateTime.UtcNow, left, slot);
+                    if (more == null) return false;
+                    var all = ModeDrain.Parse(hw.GetOption(slot));
+                    all.Hours += more.Hours; all.Wh += more.Wh;
+                    hw.SetOption(slot, all.Save());
+                    return true;
+                });
+                if (added && Visible && page == Page.Battery) await ShowMeasured();
             }
-            var reset = AddRow(new[] { Choice(true, "Back to the original settings for this mode") }, v => Edit(p => null));
-            reset.Panel.Margin = new Padding(0, S(12), 0, 0);
-            Heading("Follow the charger");
-            Note("Brings back the mode you last picked on battery, or plugged in.").Margin = new Padding(0, 0, 0, S(4));
-            AddSwitch("following the charger", await Run(() => hw.GetOption("FollowCharger")) != "0", () => hw.GetOption("FollowCharger") != "0", on => hw.SetOption("FollowCharger", on ? null : "0"));
-            ShowEditor();
+            catch (Exception e) { Say(e.Message, true); }
         }
 
-        /// <summary>Saves a change to the mode being edited, and applies it if the laptop is in that mode now.</summary>
-        void Edit(Func<Profile, Profile> change)
-        {
-            string name = editing;
-            Apply("Saving " + name, () =>
-            {
-                var old = Profile.Named(name);
-                bool inUse = Profile.Match(Profile.Read(hw)) == old;
-                var p = change(Profile.Parse(name, old.Save())); // a copy; null goes back to the original
-                foreach (string saved in Profile.SavedAs(name)) hw.SetOption("Mode " + saved, null);
-                if (p != null) hw.SetOption("Mode " + name, p.Save());
-                foreach (string slot in DrainSlots(name)) hw.SetOption(slot, null); // what was measured no longer describes this mode
-                Profile.Load(hw);
-                if (inUse) Profile.Named(name).Apply(hw);
-            }, RefreshModes, name + " mode is saved.");
-        }
-
-        void ShowEditor()
-        {
-            if (editRow == null || powerRow == null) return;
-            var p = Profile.Named(editing);
-            editRow.Select(editing);
-            powerRow.Select(p.Power);
-            if (boostRow != null) boostRow.Select(p.Boost == null ? -1 : p.Boost.Value ? 1 : 0);
-            if (screenRow != null) screenRow.Select(p.Screen);
-        }
-
-        async Task BuildThermal()
-        {
-            var now = await Run(hw.ReadThermal);
-            if (now == null) return;
-            Heading("Dell thermal mode");
-            ChoiceRow<Thermal> row = null;
-            var all = new[] { Choice(Thermal.Quiet, "Quiet"), Choice(Thermal.Cool, "Cool"), Choice(Thermal.Balanced, "Balanced"), Choice(Thermal.Performance, "Ultra") };
-            var names = all.Where(c => (now.Supported & c.Key) != 0).ToList();
-            row = AddRow(names, m => Apply(names.First(n => n.Key == m).Value + " thermal mode", () => hw.SetThermal(m),
-                async () => row.Select((await Run(hw.ReadThermal)).Current)));
-            row.Select(now.Current);
-        }
-
-        // ---- Home: battery ----
+        // ---- Battery page: charging ----
 
         async Task BuildCharge()
         {
             var now = await Run(hw.ReadCharge);
-            string health = null;
-            try { health = await Run(hw.ReadBatteryHealth); } catch (Exception) { } // some batteries do not say
-            Heading("Battery");
-            if (health != null) AddLabel(health, theme.Muted);
+            Group("Charging");
             if (now == null) { await BuildAlert(); return; }
-            var all = new[] { Choice("Adaptive", "Adaptive"), Choice("Standard", "Standard"), Choice("Express", "Fast"), Choice("PrimAcUse", "Plugged in") };
-            var names = all.Where(c => now.Supported.Count == 0 || now.Supported.Contains(c.Key)).ToList();
-            ChoiceRow<string> row = null; Label caption = null; TrackBar slider = null;
+            var all = new[] { Choice("Adaptive", "Adaptive"), Choice("Standard", "Standard"), Choice("Express", "Fast"), Choice("PrimAcUse", "Plugged in"), Choice("Custom", "Limit") };
+            bool limit = now.Stop != null && (now.Supported.Count == 0 || now.Supported.Contains("Custom"));
+            var names = all.Where(c => c.Key == "Custom" ? limit : now.Supported.Count == 0 || now.Supported.Contains(c.Key)).ToList();
+            IPick<string> row = null; Slider slider = null;
             Action<ChargeState> show = s =>
             {
-                row.Select(s.Mode);
+                row.Put(s.Mode);
                 if (slider == null) return;
-                if (s.Stop != null) slider.Value = Math.Max(slider.Minimum, Math.Min(slider.Maximum, s.Stop.Value));
-                caption.Text = s.Mode == "Custom" ? "Stops charging at " + s.Stop + "%, starts again below " + s.Start + "%" : "Charge limit is off. Drag to set one.";
+                if (s.Stop != null) slider.Put(s.Stop.Value);
+                ((Row)slider.Parent).Sub = s.Mode == "Custom" ? "On. Charges again below " + s.Start + "%." : "Off. Drag to set one.";
             };
             Func<Task> refresh = async () => show(await Run(hw.ReadCharge));
-            row = AddRow(names, t => Apply(names.First(n => n.Key == t).Value + " charging", () => hw.SetChargeMode(t), refresh));
-            if (now.Stop != null && (now.Supported.Count == 0 || now.Supported.Contains("Custom")))
-            {
-                caption = AddLabel("", theme.Muted, 6);
-                slider = AddSlider("Charge limit", ChargeRules.MinStop, ChargeRules.MaxStop,
-                    v => caption.Text = "Stop charging at " + v + "%",
-                    v => Apply(v + "% charge limit", () => hw.SetChargeLimit(v), refresh));
-            }
+            row = AddChoice("How it charges", names, t => { if (t == "Custom") Apply(slider.Value + "% charge limit", () => hw.SetChargeLimit(slider.Value), refresh); else Apply(names.First(n => n.Key == t).Value + " charging", () => hw.SetChargeMode(t), refresh); },
+                "Adaptive follows your habits. Fast fills up sooner but wears the battery more. Plugged in is for a laptop that rarely leaves its charger.", true);
+            if (limit) slider = AddSlider("Charge limit", ChargeRules.MinStop, ChargeRules.MaxStop, "%", v => Apply(v + "% charge limit", () => hw.SetChargeLimit(v), refresh));
             show(now);
         }
 
         async Task BuildAlert()
         {
-            AddLabel("Apps cannot set a charge limit on this laptop. Look for one in the BIOS menu (System page).", theme.Muted);
             bool now = await Run(() => hw.GetOption("ChargeAlert")) != null;
-            AddSwitch("the charge alert", now, () => hw.GetOption("ChargeAlert") != null, on =>
+            await AddOption("Tell me at " + ChargeAlert.Level + "%", () => hw.GetOption("ChargeAlert") != null, on =>
             {
                 hw.SetOption("ChargeAlert", on ? "1" : null);
-                Invoke((Action)(() => { alertOn = on; WatchBattery(); }));
-            }, "No alert", "Alert at " + ChargeAlert.Level + "%");
+                BeginInvoke((Action)(() => { alertOn = on; WatchBattery(); }));
+            }, "Unplugging near 80% is easier on the battery. Apps cannot set a charge limit on this laptop, but its BIOS menu may have one: see Settings.");
             alertOn = now; WatchBattery();
         }
 
@@ -975,10 +897,402 @@ namespace XpsControl
             }
         }
 
-        // ---- Modes page: automatic modes ----
+        // ---- Battery page: screen, sleep and lid ----
+
+        class PlanRow { public PlanSetting Setting; public IPick<uint> Pick; public Row Line; }
+        readonly List<PlanRow> planRows = new List<PlanRow>();
+        IPick<bool> sourceRow;
+        bool showPlugged;
+
+        async Task BuildPower()
+        {
+            showPlugged = hw.PluggedIn;
+            Group("Screen, sleep and lid");
+            sourceRow = AddBig("Settings for", new[] { Choice(false, "On battery"), Choice(true, "Plugged in") }, async plugged => { showPlugged = plugged; try { await RefreshPower(); } catch (Exception e) { Say(e.Message, true); } });
+            foreach (var each in PlanSetting.All)
+            {
+                var s = each;
+                var now = await Run(() => new[] { hw.ReadPlanSetting(s, false), hw.ReadPlanSetting(s, true) });
+                if (now[0] == null) continue;
+                var pick = AddChoice(s.Title, s.BatteryOnly ? s.Choices(now[0]) : s.Choices(now), v =>
+                {
+                    bool plugged = showPlugged;
+                    Apply("Changing it", () => hw.SetPlanSetting(s, plugged, v), RefreshPower, s.Title + ": " + s.Name(v) + (plugged ? ", plugged in." : ", on battery."));
+                }, s.Note, true);
+                planRows.Add(new PlanRow { Setting = s, Pick = pick, Line = (Row)((Control)pick).Parent });
+            }
+            await RefreshPower();
+        }
+
+        async Task RefreshPower()
+        {
+            if (sourceRow == null) return;
+            bool plugged = showPlugged;
+            var now = await Run(() => planRows.Select(r => hw.ReadPlanSetting(r.Setting, plugged)).ToList());
+            sourceRow.Put(plugged);
+            for (int i = 0; i < now.Count; i++)
+            {
+                planRows[i].Pick.Put(now[i] ?? 0, now[i] != null);
+                ((Stack)planRows[i].Line.Parent).Show(planRows[i].Line, !(plugged && planRows[i].Setting.BatteryOnly));
+            }
+            Fit();
+        }
+
+        // ---- Display page ----
+
+        IPick<string> lookRow, colorRow;
+        IPick<int> savingRow, limitRow;
+        Switch autoSwitch, contrastSwitch, latencySwitch;
+        Slider strengthBar, contrastBar, midtoneBar;
+        Row pictureReset;
+        Words lookNote;
+
+        async Task<List<string>> BuildDisplay()
+        {
+            var now = await Run(() => DisplayState.Read(hw));
+            var looks = Look.For(now.Color, now.Saving);
+            if (looks.Count > 1)
+            {
+                Group();
+                lookRow = AddBig("Display profile", looks.Select(l => Choice(l.Name, l.Name)), name => Apply(name, () => Look.All.First(l => l.Name == name).Apply(hw), RefreshDisplay));
+                lookNote = AddNote("");
+            }
+            Group();
+            if (now.Brightness != null) AddBrightness(RefreshDisplay);
+            if (now.Auto != null) autoSwitch = AddSwitch("Follow the room's light", hw.SetAutoBrightness, RefreshDisplay, "Windows adjusts the brightness with the light sensor.");
+            AddRates(now.Screen, RefreshDisplay);
+            if (now.Color != null || now.Tuning != null) Group("Color");
+            if (now.Color != null)
+                colorRow = AddChoice("Color mode", now.Color.Modes.Select(m => Choice(m, m)), m => Apply(m + " color", () => hw.SetColor(m), RefreshDisplay), "Accurate shows colors as intended in every app. HDR is for HDR video and games.");
+            if (now.Tuning != null)
+            {
+                const string Judge = "Works in Standard color. Judge it by eye: Intel's driver cannot report it back.";
+                strengthBar = AddSlider("Color strength", ColorTuning.Min, ColorTuning.Max, "%", v => Tune(t => t.Strength = v), Judge);
+                contrastBar = AddSlider("Contrast", ColorTuning.Min, ColorTuning.Max, "%", v => Tune(t => t.Contrast = v));
+                midtoneBar = AddSlider("Mid-tones", ColorTuning.Min, ColorTuning.Max, "%", v => Tune(t => t.Midtones = v));
+                pictureReset = AddButton("Normal picture", "Reset", () => Apply("The normal picture", () => hw.SetTuning(new ColorTuning()), RefreshDisplay));
+            }
+            if (now.Saving != null || now.Contrast != null || now.Games != null) Group("Intel graphics");
+            if (now.Saving != null)
+            {
+                string[] words = now.Saving.Max == 3 ? new[] { "Off", "Low", "Medium", "High" } : null;
+                savingRow = AddChoice("Screen power saving", Enumerable.Range(0, now.Saving.Max + 1).Select(i => Choice(i, words != null ? words[i] : i == 0 ? "Off" : i.ToString())),
+                    l => Apply(l == 0 ? "Screen power saving off" : "Screen power saving", () => hw.SetScreenSaving(l), RefreshDisplay), "On battery, dims the backlight and shifts contrast to hide it. Off gives the truest picture.", true);
+            }
+            if (now.Contrast != null) contrastSwitch = AddSwitch("More contrast in bright light", hw.SetContrast, RefreshDisplay);
+            if (now.Games != null)
+            {
+                if (now.Games.Max > 0) limitRow = AddChoice("Frame limit in games", now.Games.Limits().Select(l => Choice(l, l == 0 ? "No limit" : l + " fps")), l => Apply(l == 0 ? "No frame limit" : l + " fps limit", () => hw.SetFrameLimit(l), RefreshDisplay), "A frame limit saves battery and heat.", true);
+                if (now.Games.LowLatency != null) latencySwitch = AddSwitch("Low latency in games", hw.SetLowLatency, RefreshDisplay);
+            }
+            Group("More in Windows");
+            AddWindows("Night light", "ms-settings:nightlight");
+            AddWindows("Color profiles", "colorcpl.exe");
+            AddWindows("All display settings", "ms-settings:display");
+            ShowDisplay(now);
+            return now.Problems;
+        }
+
+        /// <summary>Changes one of the picture sliders and keeps the other two.</summary>
+        void Tune(Action<ColorTuning> change)
+        {
+            Apply("Changing the picture", () => { var t = hw.ReadTuning(); if (t == null) throw new HardwareException("Intel's picture settings are not available now."); change(t); hw.SetTuning(t); }, RefreshDisplay, "Picture changed.");
+        }
+
+        async Task RefreshDisplay()
+        {
+            ShowDisplay(await Run(() => DisplayState.Read(hw)));
+            await RefreshModes(); // a display profile may have moved the refresh rate
+        }
+
+        void ShowDisplay(DisplayState now)
+        {
+            if (lookRow != null)
+            {
+                var look = Look.Match(now.Color, now.Saving, now.Screen);
+                lookRow.Put(look == null ? "" : look.Name, look != null);
+                lookNote.Text = look == null ? "Your own mix of the settings below." : look.Note;
+            }
+            ShowBrightness(now.Brightness);
+            if (autoSwitch != null) autoSwitch.Put(now.Auto == true, now.Auto != null);
+            if (colorRow != null) colorRow.Put(now.Color == null ? "" : now.Color.Mode, now.Color != null);
+            if (savingRow != null) savingRow.Put(now.Saving == null ? 0 : now.Saving.Level, now.Saving != null);
+            if (strengthBar != null)
+            {
+                bool usable = now.Tuning != null && now.Tuning.Usable;
+                var tune = now.Tuning ?? new ColorTuning();
+                strengthBar.Put(tune.Strength, usable); contrastBar.Put(tune.Contrast, usable); midtoneBar.Put(tune.Midtones, usable);
+                pictureReset.Box.Enabled = usable;
+            }
+            if (contrastSwitch != null) contrastSwitch.Put(now.Contrast == true, now.Contrast != null);
+            if (limitRow != null) limitRow.Put(now.Games == null ? 0 : now.Games.Limit, now.Games != null);
+            if (latencySwitch != null) latencySwitch.Put(now.Games != null && now.Games.LowLatency == true, now.Games != null);
+        }
+
+        // ---- Sound and devices page ----
+
+        Switch speakerMute; Slider microphoneBar;
+
+        async Task BuildSound()
+        {
+            var now = await Run(hw.ReadSound);
+            Group();
+            if (now == null) AddNote("Windows found no sound device.");
+            if (now != null && now.Speakers != null)
+            {
+                AddVolume();
+                speakerMute = AddSwitch("Mute", on => hw.SetMute(false, on), RefreshSound);
+            }
+            if (now != null && now.Microphone != null)
+            {
+                microphoneBar = AddSlider("Microphone", 0, 100, "%", v => Apply("Microphone " + v + "%", () => hw.SetVolume(true, v), RefreshSound));
+                AddMicrophoneMute();
+            }
+            AddWindows("Bass, noise removal and devices", "ms-settings:sound");
+            AddWindows("Volume per app", "ms-settings:apps-volume");
+            AddWindows("Camera effects", "ms-settings:camera");
+            ShowSound(now);
+        }
+
+        void ShowSound(SoundState now)
+        {
+            foreach (var b in volumeBars) b.Put(now == null ? 0 : now.Speakers ?? 0, now != null && now.Speakers != null);
+            if (speakerMute != null) speakerMute.Put(now != null && now.SpeakersMuted, now != null);
+            if (microphoneBar != null) microphoneBar.Put(now == null ? 0 : now.Microphone ?? 0, now != null && now.Microphone != null);
+            foreach (var m in microphoneMutes) m.Put(now != null && now.MicrophoneMuted, now != null && now.Microphone != null);
+        }
+
+        async Task RefreshSound() { ShowSound(await Run(hw.ReadSound)); }
+
+        readonly Dictionary<PresenceSwitch, Switch> presence = new Dictionary<PresenceSwitch, Switch>();
+        Switch tapSwitch, scrollSwitch, mouseSwitch;
+        Slider speedBar;
+
+        async Task BuildPresence()
+        {
+            var now = await Run(hw.ReadPresence);
+            if (now == null) return;
+            Group("When you step away");
+            foreach (var p in now) { var s = p.Key; presence[s] = AddSwitch(s.Label, on => hw.SetPresence(s, on), RefreshDevices, "Windows does this with the camera's presence sensor."); }
+            AddWindows("Distance and timing", "ms-settings:presence");
+            ShowPresence(now);
+        }
+
+        void ShowPresence(List<KeyValuePair<PresenceSwitch, bool>> now)
+        {
+            foreach (var row in presence) row.Value.Put(now != null && now.Any(p => p.Key == row.Key && p.Value), now != null);
+        }
+
+        async Task BuildTouchpad()
+        {
+            var now = await Run(hw.ReadTouchpad);
+            if (now == null) return;
+            Group("Touchpad");
+            speedBar = AddSlider("Pointer speed", 1, 20, "", v => Apply("Pointer speed " + v, () => hw.SetTouchpad(t => t.Speed = v), RefreshDevices));
+            tapSwitch = AddSwitch("Tap to click", on => hw.SetTouchpad(t => t.Tap = on), RefreshDevices);
+            scrollSwitch = AddSwitch("Reverse scrolling", on => hw.SetTouchpad(t => t.Reversed = on), RefreshDevices);
+            mouseSwitch = AddSwitch("Stay on with a mouse plugged in", on => hw.SetTouchpad(t => t.WithMouse = on), RefreshDevices);
+            ShowTouchpad(now);
+        }
+
+        void ShowTouchpad(TouchpadState now)
+        {
+            if (tapSwitch == null) return;
+            tapSwitch.Put(now != null && now.Tap, now != null); scrollSwitch.Put(now != null && now.Reversed, now != null); mouseSwitch.Put(now != null && now.WithMouse, now != null);
+            speedBar.Put(now == null ? 0 : now.Speed, now != null);
+        }
+
+        async Task RefreshDevices()
+        {
+            if (presence.Count > 0) ShowPresence(await Run(hw.ReadPresence));
+            if (tapSwitch != null) ShowTouchpad(await Run(hw.ReadTouchpad));
+        }
+
+        Action<WifiState> showWifi;
+
+        async Task BuildWifi()
+        {
+            var now = await Run(hw.ReadWifi);
+            if (now == null) return;
+            Group("Wi-Fi");
+            if (now.Bands.Count < 2) { var says = AddNote(""); showWifi = w => { if (w != null) says.Text = WifiBands.Describe(w); }; }
+            else
+            {
+                var row = AddChoice("Band", now.Bands, v => Apply("Changing the band, Wi-Fi drops for a few seconds", () => hw.SetWifiBand(v), RefreshWifi, "Wi-Fi now prefers: " + now.Bands.First(b => b.Key == v).Value + "."),
+                    "Helps when your router uses one name for all bands. If 5 GHz has its own name, join that instead.");
+                var says = AddNote("");
+                showWifi = w => { row.Put(w == null ? "" : w.Band, w != null && w.Band != null); if (w != null) says.Text = WifiBands.Describe(w); };
+            }
+            showWifi(now);
+        }
+
+        async Task RefreshWifi() { if (showWifi != null) showWifi(await Run(hw.ReadWifi)); }
+
+        // ---- Apps and updates page ----
+
+        readonly Dictionary<SoftwareGroup, Action<SoftwareState>> softwareRows = new Dictionary<SoftwareGroup, Action<SoftwareState>>();
+
+        async Task BuildSoftware()
+        {
+            Group();
+            foreach (var each in SoftwareGroup.All)
+            {
+                var g = each;
+                var now = await Run(() => hw.ReadSoftware(g));
+                if (now == null) continue;
+                var pick = AddChoice(g.Title, new[] { Choice(false, "Running"), Choice(true, "Paused") }, pause =>
+                {
+                    if (pause && MessageBox.Show(this, g.Warning, "XPS Control", MessageBoxButtons.OKCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.OK) return;
+                    Apply(pause ? "Pausing " + g.Name : "Restoring " + g.Name, () => { if (pause) hw.PauseSoftware(g); else hw.RestoreSoftware(g); }, RefreshSoftware,
+                        pause ? "Paused: " + g.Name + "." : g.Name + " can run again. Some of it starts at the next sign-in.");
+                });
+                var row = (Row)((Control)pick).Parent;
+                softwareRows[g] = d =>
+                {
+                    if (d == null) { row.Sub = "Not installed."; return; }
+                    string size = d.Megabytes >= 1000 ? (d.Megabytes / 1000.0).ToString("0.0") + " GB" : d.Megabytes + " MB";
+                    row.Sub = d.Programs == 0 ? "Not running" : d.Programs + (d.Programs == 1 ? " program, " : " programs, ") + size + (d.Paused ? ". Click Paused again to end them." : " of memory");
+                    pick.Put(d.Paused);
+                };
+                softwareRows[g](now);
+            }
+            AddWindows("Uninstall apps", "ms-settings:appsfeatures");
+        }
+
+        async Task RefreshSoftware() { foreach (var row in softwareRows) { var g = row.Key; row.Value(await Run(() => hw.ReadSoftware(g))); } }
+
+        Stack updateList, startupList, releaseList;
+        Row updateRow;
+        bool checking;
+
+        Task BuildUpdates()
+        {
+            Group("Updates");
+            updateRow = AddButton("Dell drivers, BIOS and Windows", "Check", CheckUpdates, "Looks in Dell's list for this model and in Windows Update. It goes online only when you click, and installs nothing.");
+            updateList = AddList();
+            AddWindows("Windows Update", "ms-settings:windowsupdate");
+            return Task.FromResult(0);
+        }
+
+        async void CheckUpdates()
+        {
+            if (checking) return;
+            checking = true;
+            updateRow.Sub = "Asking Dell and Windows Update. This can take a minute\u2026";
+            try
+            {
+                var found = await Task.Run((Func<UpdateList>)hw.CheckUpdates); // not through the gate: it is slow, and the other controls should keep working
+                Fill(updateList, () =>
+                {
+                    foreach (var each in found.Items)
+                    {
+                        var u = each;
+                        Control open = u.Page == null ? null : new PushButton(kit, "Dell's page", () => OpenSite(u.Page));
+                        AddRow(u.Name, open).Sub = u.Details();
+                        if (open != null) open.AccessibleName = "Open Dell's page for " + u.Name;
+                    }
+                });
+                int n = found.Items.Count;
+                updateRow.Sub = (n > 0 ? n + (n == 1 ? " update" : " updates") + " available." : found.Problems.Count > 0 ? "" : "Everything found is up to date.") + (found.Compared > 0 ? " Compared " + found.Compared + " of Dell's packages." : "");
+                if (found.Problems.Count > 0) Say(string.Join("\n", found.Problems), true);
+            }
+            catch (Exception e) { updateRow.Sub = ""; Say(e.Message, true); }
+            finally { checking = false; }
+        }
+
+        async Task BuildStartup()
+        {
+            Group("Apps that open with Windows");
+            startupList = AddList();
+            await RefreshStartup();
+        }
+
+        async Task RefreshStartup()
+        {
+            if (startupList == null) return;
+            var now = await Run(hw.ReadStartupApps);
+            Fill(startupList, () =>
+            {
+                if (now.Count == 0) AddNote("None besides parts of Windows and drivers.");
+                foreach (var each in now) { var a = each; AddSwitch(a.Name, on => hw.SetStartupApp(a, on), RefreshStartup, "Off keeps the app installed, but it no longer opens by itself. Counts from the next sign-in.").Put(a.On); }
+            });
+        }
+
+        async Task BuildSuggestions()
+        {
+            if (await Run(hw.ReadSuggestions) == null) return;
+            Group("Windows");
+            await AddOption("Tips, promoted apps and offers", () => hw.ReadSuggestions() == true, hw.SetSuggestions, "In Start, Settings, File Explorer and notifications. Some of it changes at the next sign-in.");
+        }
+
+        /// <summary>Opens a web page through the desktop, so that the browser does not get this app's admin rights.</summary>
+        void OpenSite(string address)
+        {
+            try
+            {
+                const int Desktop = 0, DesktopWindow = 8, NeedDispatch = 1;
+                dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("Shell.Application", true));
+                object none = null; int window = 0;
+                dynamic desktop = shell.Windows().FindWindowSW(Desktop, ref none, DesktopWindow, ref window, NeedDispatch);
+                desktop.Document.Application.ShellExecute(address);
+            }
+            catch (Exception e) { Say("The page could not be opened: " + e.Message, true); }
+        }
+
+        // ---- Settings page: what each mode does ----
+
+        string editing = "Balanced";
+        IPick<string> editRow;
+        IPick<Guid> powerRow;
+        IPick<int> boostRow; // -1: leave it alone
+        IPick<ScreenRate> screenRow;
+
+        async Task BuildEditor()
+        {
+            var now = await Run(() => Profile.Read(hw));
+            var mode = Profile.Match(now);
+            if (mode != null) editing = mode.Name;
+            Group("What each mode does");
+            editRow = AddBig("Mode to edit", Profile.All.Select(p => Choice(p.Name, p.Name)), name => { editing = name; ShowEditor(); });
+            powerRow = AddChoice("Windows power mode", new[] { Choice(PowerModes.Efficiency, "Efficiency"), Choice(PowerModes.Balanced, "Balanced"), Choice(PowerModes.Performance, "Performance") }, v => Edit(p => { p.Power = v; return p; }), null, true);
+            if (now.Boost != null) boostRow = AddChoice("CPU boost", new[] { Choice(-1, "Leave as it is"), Choice(0, "Off"), Choice(1, "On") }, v => Edit(p => { p.Boost = v < 0 ? (bool?)null : v == 1; return p; }), null, true);
+            if (now.Screen != null)
+                screenRow = AddChoice("Refresh rate", new[] { Choice(ScreenRate.Keep, "Leave as it is"), Choice(ScreenRate.Everyday, RefreshRules.Everyday(now.Screen.Rates) + " Hz"), Choice(ScreenRate.Highest, now.Screen.Rates.Max() + " Hz") }, v => Edit(p => { p.Screen = v; return p; }), "Auto refresh rate wins over this.", true);
+            AddButton("Original settings for this mode", "Reset", () => Edit(p => null));
+            ShowEditor();
+        }
+
+        /// <summary>Saves a change to the mode being edited, and applies it if the laptop is in that mode now.</summary>
+        void Edit(Func<Profile, Profile> change)
+        {
+            string name = editing;
+            Apply("Saving " + name, () =>
+            {
+                var old = Profile.Named(name);
+                bool inUse = Profile.Match(Profile.Read(hw)) == old;
+                var p = change(Profile.Parse(name, old.Save())); // a copy; null goes back to the original
+                foreach (string saved in Profile.SavedAs(name)) hw.SetOption("Mode " + saved, null);
+                if (p != null) hw.SetOption("Mode " + name, p.Save());
+                foreach (string slot in DrainSlots(name)) hw.SetOption(slot, null); // what was measured no longer describes this mode
+                Profile.Load(hw);
+                if (inUse) Profile.Named(name).Apply(hw);
+            }, RefreshModes, name + " mode is saved.");
+        }
+
+        void ShowEditor()
+        {
+            if (editRow == null || powerRow == null) return;
+            var p = Profile.Named(editing);
+            editRow.Put(editing);
+            powerRow.Put(p.Power);
+            if (boostRow != null) boostRow.Put(p.Boost == null ? -1 : p.Boost.Value ? 1 : 0);
+            if (screenRow != null) screenRow.Put(p.Screen);
+        }
+
+        // ---- Settings page: automatic modes ----
 
         List<AppRule> rules = new List<AppRule>();
-        FlowLayoutPanel ruleList;
+        Stack ruleList;
         FrontWindow front;
         AppRule active; ModeState beforeApp;
         Task starting = Task.FromResult(0);
@@ -1066,23 +1380,21 @@ namespace XpsControl
         async Task BuildAutomatic()
         {
             var saved = await Run(() => new[] { hw.GetOption("AppModes"), hw.GetOption("LowBattery") });
-            Heading("While an app is open");
-            Note("Switches when its window comes to the front, and back when the app closes.").Margin = new Padding(0, 0, 0, S(4));
-            ruleList = Column(Padding.Empty);
-            into.Controls.Add(ruleList);
-            AddRow(new[] { Choice(true, "Add an app…") }, v => ChooseApp());
-            Heading("Quiet when the battery is low");
+            Group("Automatic modes");
+            await AddOption("Follow the charger", () => hw.GetOption("FollowCharger") != "0", on => hw.SetOption("FollowCharger", on ? null : "0"), "Brings back the mode you last picked on battery, or plugged in.");
             int.TryParse(saved[1], out lowLimit);
             if (lowLimit < 0 || lowLimit > 95) lowLimit = 0;
-            ChoiceRow<int> row = null;
-            row = AddRow(new[] { Choice(0, "Off"), Choice(20, "At 20%"), Choice(30, "At 30%"), Choice(50, "At 50%") }, v => Apply("Saving", () => hw.SetOption("LowBattery", v == 0 ? null : v.ToString(CultureInfo.InvariantCulture)), () =>
+            IPick<int> row = null;
+            row = AddChoice("Quiet when the battery is low", new[] { Choice(0, "Off"), Choice(20, "At 20%"), Choice(30, "At 30%"), Choice(50, "At 50%") }, v => Apply("Saving", () => hw.SetOption("LowBattery", v == 0 ? null : v.ToString(CultureInfo.InvariantCulture)), () =>
             {
-                lowLimit = v; row.Select(v); WatchBattery();
+                lowLimit = v; row.Put(v); WatchBattery();
                 if (v > 0) CheckBattery();
                 return Task.FromResult(0);
-            }, v == 0 ? "Quiet at low battery is off." : "Quiet starts at " + v + "%."));
-            row.Select(lowLimit);
+            }, v == 0 ? "Quiet at low battery is off." : "Quiet starts at " + v + "%."), null, true);
+            row.Put(lowLimit);
             WatchBattery();
+            AddButton("A mode while an app is open", "Add an app\u2026", ChooseApp, "Switches when the app's window comes to the front, and back when the app closes.");
+            ruleList = AddList();
             UseRules(AppRule.Parse(saved[0]));
         }
 
@@ -1096,8 +1408,7 @@ namespace XpsControl
                 foreach (var each in rules)
                 {
                     var r = each;
-                    AddLabel(r.Program, theme.Muted, 4);
-                    AddRow(Profile.All.Select(p => Choice(p.Name, p.Name)).Concat(new[] { Choice("", "Remove") }), mode => SaveRules(mode == "" ? rules.Where(x => x != r).ToList() : rules.Select(x => x == r ? new AppRule { Program = r.Program, Mode = mode } : x).ToList())).Select(r.Mode);
+                    AddChoice(r.Program, Profile.All.Select(p => Choice(p.Name, p.Name)).Concat(new[] { Choice("", "Remove") }), mode => SaveRules(mode == "" ? rules.Where(x => x != r).ToList() : rules.Select(x => x == r ? new AppRule { Program = r.Program, Mode = mode } : x).ToList()), null, true).Put(r.Mode);
                 }
             });
         }
@@ -1107,20 +1418,10 @@ namespace XpsControl
             Apply("Saving", () => hw.SetOption("AppModes", now.Count == 0 ? null : AppRule.Save(now)), () => { UseRules(now); return Task.FromResult(0); }, "Automatic modes are saved.");
         }
 
-        /// <summary>Replaces what a list shows.</summary>
-        void Fill(FlowLayoutPanel list, Action add)
-        {
-            var before = into;
-            list.SuspendLayout();
-            foreach (var c in list.Controls.Cast<Control>().ToList()) c.Dispose();
-            into = list;
-            try { add(); } finally { into = before; list.ResumeLayout(); Fit(); }
-        }
-
         /// <summary>A menu of the apps with a window now, and a way to pick any other.</summary>
         void ChooseApp()
         {
-            var menu = new ContextMenuStrip();
+            var menu = kit.Menu();
             var open = System.Diagnostics.Process.GetProcesses().Where(p => p.MainWindowHandle != IntPtr.Zero && p.MainWindowTitle != "" && p.Id != System.Diagnostics.Process.GetCurrentProcess().Id)
                 .Select(p => p.ProcessName + ".exe").Distinct(StringComparer.OrdinalIgnoreCase).Where(n => !string.Equals(n, "ApplicationFrameHost.exe", StringComparison.OrdinalIgnoreCase)); // the frame that all store apps share
             foreach (string each in open.OrderBy(n => n, StringComparer.CurrentCultureIgnoreCase)) { string name = each; menu.Items.Add(name.Replace("&", "&&"), null, (s, e) => AddRule(name)); }
@@ -1139,554 +1440,56 @@ namespace XpsControl
             SaveRules(rules.Concat(new[] { new AppRule { Program = program, Mode = "Performance" } }).ToList());
         }
 
-        // ---- Display page ----
+        // ---- Settings page: this app and the laptop ----
 
-        ChoiceRow<string> lookRow, colorRow;
-        ChoiceRow<int> savingRow;
-        ChoiceRow<bool> autoRow, contrastRow, latencyRow;
-        ChoiceRow<int> limitRow;
-        SliderLine strengthLine, contrastLine, midtoneLine;
-        ChoiceRow<bool> tuningReset;
-        Label lookNote, colorNote, brightnessText;
-        TrackBar brightness;
+        Row versionRow;
 
-        async Task<List<string>> BuildDisplay()
+        async Task BuildApp()
         {
-            var now = await Run(() => DisplayState.Read(hw));
-            var looks = Look.For(now.Color, now.Saving);
-            if (looks.Count > 1)
+            Group("This app");
+            await AddOption("Start with Windows", hw.ReadAutostart, hw.SetAutostart, "Installs this version in Program Files and starts it in the tray. After an update, turn this off and on again.");
+            stayOpen = KeepOpen || await Run(() => hw.GetOption("Stay open")) != null;
+            await AddOption("Stay open when I click elsewhere", () => hw.GetOption("Stay open") != null, on =>
             {
-                Heading("Display profile");
-                lookRow = AddRow(looks.Select(l => Choice(l.Name, l.Name)), name => Apply(name, () => Look.All.First(l => l.Name == name).Apply(hw), RefreshDisplay));
-                lookNote = Note("");
+                hw.SetOption("Stay open", on ? "1" : null);
+                BeginInvoke((Action)(() => stayOpen = KeepOpen || on));
+            }, "Off closes the window to the tray, where the app reads nothing.");
+            versionRow = AddButton("XPS Control " + App.Version, "Check", CheckRelease, "Looking for a newer version goes online to GitHub, only when you click, and installs nothing.");
+            releaseList = AddList();
+
+            Group("Keyboard shortcuts");
+            hotkeys = new List<Hotkey>
+            {
+                new Hotkey { Id = 1, Option = "Shortcut", Label = "Next mode", Key = Keys.P, Do = () => SwitchFromOutside(() => Profile.After(Profile.Match(Profile.Read(hw)))) },
+                new Hotkey { Id = 2, Option = "Shortcut rate", Label = "Refresh rate", Key = Keys.R, Do = NextRate },
+                new Hotkey { Id = 3, Option = "Shortcut microphone", Label = "Microphone on or off", Key = Keys.M, Do = SwitchMicrophone },
+                new Hotkey { Id = 4, Option = "Shortcut window", Label = "Open or hide this window", Key = Keys.X, Do = () => { if (Visible) Hide(); else Open(); } }
+            };
+            var problems = new List<string>();
+            foreach (var each in hotkeys)
+            {
+                var h = each;
+                var s = await AddOption(h.Label + Dot + "Ctrl+Alt+" + h.Key, () => hw.GetOption(h.Option) != null, on => { Invoke((Action)(() => Listen(h, on))); hw.SetOption(h.Option, on ? "1" : null); });
+                if (s.Checked) try { Listen(h, true); } catch (HardwareException e) { problems.Add(e.Message); }
             }
-            if (now.Brightness != null)
-            {
-                Heading("Brightness");
-                brightnessText = AddLabel("", theme.Muted);
-                brightness = AddSlider("Brightness", 0, 100, v => brightnessText.Text = v + "%", v => Apply(v + "% brightness", () => hw.SetBrightness(v), RefreshDisplay), 150);
-            }
-            if (now.Auto != null)
-            {
-                autoRow = AddRow(new[] { Choice(false, "Manual"), Choice(true, "Follow the room's light") }, on => Apply(on ? "Automatic brightness" : "Manual brightness", () => hw.SetAutoBrightness(on), RefreshDisplay));
-            }
-            if (now.Color != null)
-            {
-                Heading("Color");
-                colorRow = AddRow(now.Color.Modes.Select(m => Choice(m, m)), m => Apply(m + " color", () => hw.SetColor(m), RefreshDisplay));
-                colorNote = Note("");
-            }
-            if (now.Tuning != null)
-            {
-                Heading("Picture (Intel)");
-                strengthLine = AddSliderLine("Color strength", ColorTuning.Min, ColorTuning.Max, v => Tune(t => t.Strength = v));
-                contrastLine = AddSliderLine("Contrast", ColorTuning.Min, ColorTuning.Max, v => Tune(t => t.Contrast = v));
-                midtoneLine = AddSliderLine("Mid-tones", ColorTuning.Min, ColorTuning.Max, v => Tune(t => t.Midtones = v));
-                tuningReset = AddRow(new[] { Choice(true, "Back to the normal picture") }, v => Apply("The normal picture", () => hw.SetTuning(new ColorTuning()), RefreshDisplay));
-                Note("Works in Standard color. Judge color strength by eye: the driver cannot report it back.");
-            }
-            if (now.Saving != null)
-            {
-                Heading("Screen power saving on battery (Intel)");
-                string[] words = now.Saving.Max == 3 ? new[] { "Off", "Low", "Medium", "High" } : null;
-                savingRow = AddRow(Enumerable.Range(0, now.Saving.Max + 1).Select(i => new KeyValuePair<int, string>(i, words != null ? words[i] : i == 0 ? "Off" : i.ToString())),
-                    l => Apply(l == 0 ? "Screen power saving off" : "Screen power saving", () => hw.SetScreenSaving(l), RefreshDisplay));
-                Note("Dims the backlight and shifts contrast to hide it. Off gives the truest picture.");
-            }
-            if (now.Contrast != null) contrastRow = AddToggle("More contrast in bright light (Intel)", hw.SetContrast, RefreshDisplay);
-            if (now.Games != null)
-            {
-                Heading("Games (Intel)");
-                if (now.Games.Max > 0) limitRow = AddRow(now.Games.Limits().Select(l => Choice(l, l == 0 ? "No limit" : l + " fps")), l => Apply(l == 0 ? "No frame limit" : l + " fps limit", () => hw.SetFrameLimit(l), RefreshDisplay));
-                if (now.Games.LowLatency != null) latencyRow = AddToggle("Low latency", hw.SetLowLatency, RefreshDisplay);
-                Note("A frame limit saves battery and heat in games.");
-            }
-            Heading("More in Windows");
-            AddRow(new[] { Choice("ms-settings:nightlight", "Night light"), Choice("colorcpl.exe", "Color profiles"), Choice("ms-settings:display", "All settings") }, OpenWindows);
-            ShowDisplay(now);
-            return now.Problems;
+
+            Group("This laptop");
+            AddLink("Restart into the BIOS menu\u2026", AskForBios, Glyph.Next);
+            AddLink("Copy a report of what it supports", CopyReport, Glyph.Copy);
+            if (problems.Count > 0) throw new HardwareException(string.Join(" ", problems));
         }
-
-        /// <summary>Changes one of the picture sliders and keeps the other two.</summary>
-        void Tune(Action<ColorTuning> change)
-        {
-            Apply("Changing the picture", () => { var t = hw.ReadTuning(); if (t == null) throw new HardwareException("Intel's picture settings are not available now."); change(t); hw.SetTuning(t); }, RefreshDisplay, "Picture changed.");
-        }
-
-        async Task RefreshDisplay()
-        {
-            ShowDisplay(await Run(() => DisplayState.Read(hw)));
-            await RefreshModes(); // a display profile may have moved the refresh rate
-        }
-
-        void ShowDisplay(DisplayState now)
-        {
-            if (lookRow != null)
-            {
-                var look = Look.Match(now.Color, now.Saving, now.Screen);
-                lookRow.Select(look == null ? "" : look.Name, look != null);
-                lookNote.Text = look == null ? "Your own mix of the settings below." : look.Note;
-            }
-            if (brightness != null && now.Brightness != null) { brightness.Value = Math.Max(0, Math.Min(100, now.Brightness.Value)); brightnessText.Text = now.Brightness + "%"; }
-            if (autoRow != null) autoRow.Select(now.Auto == true, now.Auto != null);
-            if (colorRow != null)
-            {
-                colorRow.Select(now.Color == null ? "" : now.Color.Mode, now.Color != null);
-                colorNote.Text = "Accurate shows colors as intended in every app. HDR is for HDR video and games.";
-            }
-            if (savingRow != null) savingRow.Select(now.Saving == null ? 0 : now.Saving.Level, now.Saving != null);
-            if (strengthLine != null)
-            {
-                bool usable = now.Tuning != null && now.Tuning.Usable;
-                var tune = now.Tuning ?? new ColorTuning();
-                strengthLine.Show(tune.Strength, usable); contrastLine.Show(tune.Contrast, usable); midtoneLine.Show(tune.Midtones, usable);
-                tuningReset.Select(true, false); tuningReset.Panel.Enabled = usable;
-            }
-            if (contrastRow != null) contrastRow.Select(now.Contrast == true, now.Contrast != null);
-            if (limitRow != null) limitRow.Select(now.Games == null ? 0 : now.Games.Limit, now.Games != null);
-            if (latencyRow != null) latencyRow.Select(now.Games != null && now.Games.LowLatency == true, now.Games != null);
-            Fit();
-        }
-
-        // ---- Power page ----
-
-        class PlanRow { public PlanSetting Setting; public ChoiceRow<uint> Row; public Label Heading; }
-        readonly List<PlanRow> planRows = new List<PlanRow>();
-        ChoiceRow<bool> sourceRow;
-        bool showPlugged;
-
-        async Task BuildPower()
-        {
-            showPlugged = hw.PluggedIn;
-            sourceRow = AddRow(new[] { Choice(false, "On battery"), Choice(true, "Plugged in") }, async plugged => { showPlugged = plugged; try { await RefreshPower(); } catch (Exception e) { Say(e.Message, true); } });
-            sourceRow.Panel.Margin = new Padding(0, S(4), 0, 0);
-            Note("Each has its own settings. Windows keeps them, so they also work while this app is closed.");
-            foreach (var each in PlanSetting.All)
-            {
-                var s = each;
-                var now = await Run(() => new[] { hw.ReadPlanSetting(s, false), hw.ReadPlanSetting(s, true) });
-                if (now[0] == null) continue;
-                var row = new PlanRow { Setting = s, Heading = AddLabel(s.Title, theme.Text, 8, true) };
-                row.Row = AddRow(s.BatteryOnly ? s.Choices(now[0]) : s.Choices(now), v =>
-                {
-                    bool plugged = showPlugged;
-                    Apply("Changing it", () => hw.SetPlanSetting(s, plugged, v), RefreshPower, s.Title + ": " + s.Name(v) + (plugged ? ", plugged in." : ", on battery."));
-                });
-                if (s.Note != null) Note(s.Note);
-                planRows.Add(row);
-            }
-            await RefreshPower();
-        }
-
-        async Task RefreshPower()
-        {
-            if (sourceRow == null) return;
-            bool plugged = showPlugged;
-            var now = await Run(() => planRows.Select(r => hw.ReadPlanSetting(r.Setting, plugged)).ToList());
-            sourceRow.Select(plugged);
-            for (int i = 0; i < now.Count; i++)
-            {
-                planRows[i].Row.Select(now[i] ?? 0, now[i] != null);
-                planRows[i].Heading.Visible = planRows[i].Row.Panel.Visible = !(plugged && planRows[i].Setting.BatteryOnly);
-            }
-            Fit();
-        }
-
-        // ---- Battery page ----
-
-        /// <summary>Where a mode's measurements are kept: as the mode is, then with boost switched on or off afterwards, which makes a big difference.</summary>
-        static string[] DrainSlots(string mode) { return new[] { Drain + mode, Drain + mode + BoostOn, Drain + mode + BoostOff }; }
-        const string BoostOn = ", boost on", BoostOff = ", boost off", Drain = "Drain ", Measuring = "Compare modes", AppHours = "App list hours";
-        Label lifeText;
-        Bars dayBars, appBars, modeBars;
-        ChoiceRow<int> periodRow;
-        Label appNote;
-        AppPowerList[] appPower;
-        double fullWh;
-        int period; // 0: the last day, 1: the last week
-        bool measuring, readingBattery;
-        DateTime appsRead; int appHours = 24;
-        readonly DrainMeter meter = new DrainMeter();
-
-        Bars AddBars(float labels, float figures)
-        {
-            var b = new Bars(theme, scale, labels, figures) { Width = RowWidth };
-            into.Controls.Add(b);
-            return b;
-        }
-
-        static string Time(double hours) { int m = (int)Math.Round(hours * 60); return m >= 60 ? m / 60 + " h" + (m % 60 == 0 ? "" : " " + m % 60 + " min") : m + " min"; }
-        static string Wh(double v) { return Number(v, "0.0") + " Wh"; }
-
-        async Task BuildBattery()
-        {
-            Heading("How long it lasts");
-            lifeText = AddLabel("", theme.Muted);
-            Heading("The last 7 days on battery");
-            Note("In use, then asleep or off in gray.").Margin = new Padding(0, 0, 0, S(4));
-            dayBars = AddBars(0.24f, 0.3f);
-            Heading("What used it");
-            periodRow = AddRow(new[] { Choice(0, "Last 24 hours"), Choice(1, "Last 7 days") }, v => { period = v; ShowApps(); });
-            periodRow.Panel.Margin = new Padding(0, 0, 0, S(4));
-            appBars = AddBars(0.4f, 0.3f);
-            appNote = Note("");
-            Note("Reading this list is the slowest thing the app does, so it only happens when you open this page, and at most:").Margin = new Padding(0, 0, 0, S(4));
-            int.TryParse(await Run(() => hw.GetOption(AppHours)), out appHours);
-            if (appHours != 1 && appHours != 12) appHours = 24;
-            ChoiceRow<int> oftenRow = null;
-            oftenRow = AddRow(new[] { Choice(24, "Once a day"), Choice(12, "Twice a day"), Choice(1, "Every hour") }, v => Apply("Saving", () => hw.SetOption(AppHours, v == 24 ? null : v.ToString(CultureInfo.InvariantCulture)), () => { appHours = v; oftenRow.Select(v); return Task.FromResult(0); }, "Saved."));
-            oftenRow.Select(appHours);
-            oftenRow.Panel.Margin = new Padding(0, 0, 0, S(4));
-            AddRow(new[] { Choice(true, "Read it now") }, async v => { try { await RefreshBattery(true); } catch (Exception e) { Say(e.Message, true); } });
-            Heading("Which mode lasts longest");
-            Note("While this is on, the app compares the battery once a minute as you work on battery. It depends on what you do, so give each mode a few hours.").Margin = new Padding(0, 0, 0, S(4));
-            measuring = await Run(() => hw.GetOption(Measuring)) != null;
-            AddSwitch("comparing the modes", measuring, () => hw.GetOption(Measuring) != null, on =>
-            {
-                hw.SetOption(Measuring, on ? "1" : null);
-                BeginInvoke((Action)(() => { measuring = on; WatchBattery(); Measure(); }));
-            });
-            WatchBattery();
-            modeBars = AddBars(0.42f, 0.42f);
-            modeBars.Margin = new Padding(0, S(6), 0, S(4));
-            AddRow(new[] { Choice(true, "Start the comparison over") }, v => Apply("Starting over", () => { foreach (string slot in Profile.All.SelectMany(p => DrainSlots(p.Name))) hw.SetOption(slot, null); }, ShowMeasured, "The comparison starts over."));
-            await ShowMeasured();
-            ShowApps();
-        }
-
-        async Task RefreshBattery(bool appsToo = false)
-        {
-            if (modeBars == null) return;
-            await ShowMeasured();
-            if (readingBattery) return;
-            readingBattery = true;
-            string problem = null;
-            // Not through the gate: it takes a few seconds, and the other controls should keep working.
-            try { ShowHistory(await Task.Run((Func<BatteryHistory>)hw.ReadBatteryHistory)); } catch (Exception e) { problem = e.Message; }
-            if (appsToo || appPower == null || BatteryRecords.Due(appsRead, appHours, DateTime.Now))
-            {
-                Say("Reading which apps used the battery\u2026", false);
-                try { appPower = await Task.Run((Func<AppPowerList[]>)hw.ReadAppPower); appsRead = DateTime.Now; } catch (Exception e) { problem = problem ?? e.Message; }
-            }
-            readingBattery = false;
-            ShowApps();
-            try { await ShowMeasured(); } catch (Exception e) { problem = problem ?? e.Message; }
-            Say(problem ?? "Ready.", problem != null);
-        }
-
-        void ShowHistory(BatteryHistory h)
-        {
-            if (h == null) { lifeText.Text = "Windows found no battery."; return; }
-            fullWh = h.Full;
-            var says = new List<string>();
-            if (h.Watts == null) says.Add("Not enough use on battery in the last 7 days to say.");
-            else says.Add("About " + Time(h.Full / h.Watts.Value) + " of use from a full battery, at " + Number(h.Watts, "0.0") + " W on average.");
-            if (h.SleepLoss != null) says.Add("Asleep or off, it loses about " + Number(h.SleepLoss, "0.0") + "% an hour.");
-            if (h.Uncounted >= 1) says.Add("Another " + Wh(h.Uncounted) + " went around restarts, where Windows did not keep proper time.");
-            string health = Readings.Health(h.Design * 1000, h.Full * 1000, h.Cycles);
-            if (health != null) says.Add(health + ".");
-            lifeText.Text = string.Join("\n", says);
-            dayBars.Show(h.Days.Select(d => new BarLine { Label = d.Day.ToString("ddd d MMM", CultureInfo.CurrentCulture), First = d.Used, Second = d.Asleep, Text = d.Used + d.Asleep < 0.05 ? "none" : Number(d.Used, "0.0") + " + " + Wh(d.Asleep) }));
-        }
-
-        string ReadAt() { return "Read " + (appsRead.Date == DateTime.Today ? "today" : appsRead.ToString("ddd d MMM", CultureInfo.CurrentCulture)) + " at " + appsRead.ToString("t", CultureInfo.CurrentCulture) + "."; }
-
-        void ShowApps()
-        {
-            const int Shown = 7;
-            periodRow.Select(period);
-            var now = appPower == null ? null : appPower[period];
-            if (now == null || now.Total <= 0) { appBars.Show(new BarLine[0]); appNote.Text = now == null ? "Not read yet." : "Windows has no use on battery on record for this time. " + ReadAt(); Fit(); return; }
-            Func<string, double, BarLine> line = (name, wh) => new BarLine { Label = name, First = wh, Text = Wh(wh) + ", " + Number(100 * wh / now.Total) + "%" };
-            var lines = now.Apps.Take(Shown).Select(a => line(a.Name, a.Wh)).ToList();
-            var rest = now.Apps.Skip(Shown).ToList();
-            if (rest.Count > 0) lines.Add(line(rest.Count + (rest.Count == 1 ? " other" : " others"), rest.Sum(a => a.Wh)));
-            appBars.Show(lines);
-            appNote.Text = "An app in front also counts the screen. Windows could not tie the other " + Number(100 * (1 - now.Known / now.Total)) + "% to any app. " + ReadAt();
-            Fit();
-        }
-
-        async Task ShowMeasured()
-        {
-            var now = await Run(() => Profile.All.SelectMany(p => DrainSlots(p.Name)).Select(slot => Tuple.Create(slot, ModeDrain.Parse(hw.GetOption(slot)))).ToList());
-            modeBars.Show(now.Where(m => m.Item2.Hours > 0 || !(m.Item1.EndsWith(BoostOn) || m.Item1.EndsWith(BoostOff))).Select(m =>
-            {
-                var d = m.Item2; double? lasts = d.Lasts(fullWh);
-                return new BarLine { Label = m.Item1.Substring(Drain.Length), First = lasts ?? 0, Text = lasts != null ? Time(lasts.Value) + ", from " + Time(d.Hours) : d.Hours > 0 ? Time(d.Hours) + " measured so far" : "not measured yet" };
-            }));
-            Fit();
-        }
-
-        /// <summary>Adds the last minute to the mode in use, if the owner turned the comparison on.</summary>
-        async void Measure()
-        {
-            if (!measuring) return;
-            try
-            {
-                bool added = await Run(() =>
-                {
-                    int? left = hw.ReadBatteryLeft();
-                    var state = left == null ? null : Profile.Read(hw); var mode = state == null ? null : Profile.Match(state);
-                    string slot = mode == null ? null : DrainSlots(mode.Name)[state.Boost == null || state.Boost == (mode.Boost ?? true) ? 0 : state.Boost.Value ? 1 : 2];
-                    var more = meter.Step(DateTime.UtcNow, left, slot);
-                    if (more == null) return false;
-                    var all = ModeDrain.Parse(hw.GetOption(slot));
-                    all.Hours += more.Hours; all.Wh += more.Wh;
-                    hw.SetOption(slot, all.Save());
-                    return true;
-                });
-                if (added && Visible && page == Page.Battery) await ShowMeasured();
-            }
-            catch (Exception e) { Say(e.Message, true); }
-        }
-
-        // ---- Sound page ----
-
-        SliderLine speakerLine, microphoneLine;
-        ChoiceRow<bool> speakerMute, microphoneMute;
-
-        async Task BuildSound()
-        {
-            var now = await Run(hw.ReadSound);
-            if (now == null) Note("Windows found no sound device.");
-            if (now != null && now.Speakers != null)
-            {
-                Heading("Speakers or headphones");
-                speakerLine = AddSliderLine("Volume", 0, 100, v => Apply("Volume " + v + "%", () => hw.SetVolume(false, v), RefreshSound));
-                speakerMute = AddToggle("Mute", on => hw.SetMute(false, on), RefreshSound);
-            }
-            if (now != null && now.Microphone != null)
-            {
-                Heading("Microphone");
-                microphoneLine = AddSliderLine("Level", 0, 100, v => Apply("Microphone " + v + "%", () => hw.SetVolume(true, v), RefreshSound));
-                microphoneMute = AddToggle("Mute the microphone", on => hw.SetMute(true, on), RefreshSound);
-            }
-            Heading("More in Windows");
-            AddRow(new[] { Choice("ms-settings:sound", "Sound"), Choice("ms-settings:apps-volume", "Volume per app"), Choice("ms-settings:camera", "Camera effects") }, OpenWindows);
-            Note("Windows keeps the switches for bass, noise removal and camera effects to itself, so these buttons open its own pages.");
-            ShowSound(now);
-        }
-
-        void ShowSound(SoundState now)
-        {
-            if (speakerLine != null) { speakerLine.Show(now == null ? 0 : now.Speakers ?? 0, now != null && now.Speakers != null); speakerMute.Select(now != null && now.SpeakersMuted, now != null); }
-            if (microphoneLine != null) { microphoneLine.Show(now == null ? 0 : now.Microphone ?? 0, now != null && now.Microphone != null); microphoneMute.Select(now != null && now.MicrophoneMuted, now != null); }
-        }
-
-        async Task RefreshSound() { ShowSound(await Run(hw.ReadSound)); }
-
-        // ---- Laptop page ----
-
-        readonly Dictionary<PresenceSwitch, ChoiceRow<bool>> presenceRows = new Dictionary<PresenceSwitch, ChoiceRow<bool>>();
-        ChoiceRow<bool> tapRow, scrollRow, mouseRow;
-        TrackBar speed; Label speedText;
-
-        async Task BuildPresence()
-        {
-            var now = await Run(hw.ReadPresence);
-            if (now == null) return;
-            Heading("When you are away or looking away");
-            foreach (var p in now) { var s = p.Key; presenceRows[s] = AddToggle(s.Label, on => hw.SetPresence(s, on), RefreshLaptop); }
-            Note("Windows does this with the camera's presence sensor.");
-            AddRow(new[] { Choice("ms-settings:presence", "Distance and timing in Windows") }, OpenWindows);
-            ShowPresence(now);
-        }
-
-        void ShowPresence(List<KeyValuePair<PresenceSwitch, bool>> now)
-        {
-            foreach (var row in presenceRows) row.Value.Select(now != null && now.Any(p => p.Key == row.Key && p.Value), now != null);
-        }
-
-        async Task BuildTouchpad()
-        {
-            var now = await Run(hw.ReadTouchpad);
-            if (now == null) return;
-            Heading("Touchpad");
-            tapRow = AddToggle("Tap to click", on => hw.SetTouchpad(t => t.Tap = on), RefreshLaptop);
-            scrollRow = AddToggle("Reverse scrolling", on => hw.SetTouchpad(t => t.Reversed = on), RefreshLaptop);
-            mouseRow = AddToggle("Stay on with a mouse plugged in", on => hw.SetTouchpad(t => t.WithMouse = on), RefreshLaptop);
-            speedText = AddLabel("", theme.Muted, 4);
-            speed = AddSlider("Pointer speed", 1, 20, v => speedText.Text = "Pointer speed " + v, v => Apply("Pointer speed " + v, () => hw.SetTouchpad(t => t.Speed = v), RefreshLaptop));
-            ShowTouchpad(now);
-        }
-
-        void ShowTouchpad(TouchpadState now)
-        {
-            if (tapRow == null) return;
-            tapRow.Select(now != null && now.Tap, now != null); scrollRow.Select(now != null && now.Reversed, now != null); mouseRow.Select(now != null && now.WithMouse, now != null);
-            if (now == null) return;
-            speed.Value = Math.Max(speed.Minimum, Math.Min(speed.Maximum, now.Speed)); speedText.Text = "Pointer speed " + now.Speed;
-        }
-
-        async Task RefreshLaptop()
-        {
-            if (presenceRows.Count > 0) ShowPresence(await Run(hw.ReadPresence));
-            if (tapRow != null) ShowTouchpad(await Run(hw.ReadTouchpad));
-        }
-
-        Label wifiNote;
-
-        async Task BuildWifi()
-        {
-            var now = await Run(hw.ReadWifi);
-            if (now == null) return;
-            Heading("Wi-Fi");
-            wifiNote = AddLabel(WifiBands.Describe(now), theme.Muted);
-            if (now.Bands.Count < 2) return;
-            ChoiceRow<string> row = null;
-            row = AddRow(now.Bands, v => Apply("Changing the band, Wi-Fi drops for a few seconds", () => hw.SetWifiBand(v), async () =>
-            {
-                var after = await Run(hw.ReadWifi);
-                row.Select(after == null ? "" : after.Band, after != null);
-                if (after != null) wifiNote.Text = WifiBands.Describe(after);
-            }, "Wi-Fi now prefers: " + now.Bands.First(b => b.Key == v).Value + "."));
-            Note("Helps when your router uses one name for all bands. If 5 GHz has its own name, join that instead.");
-            row.Select(now.Band, now.Band != null);
-        }
-
-        async Task UpdateWifi()
-        {
-            if (wifiNote == null) return;
-            var now = await Run(hw.ReadWifi);
-            if (now != null) wifiNote.Text = WifiBands.Describe(now);
-        }
-
-        // ---- System page ----
-
-        FlowLayoutPanel startupList;
-
-        async Task BuildStartup()
-        {
-            Heading("Apps that open with Windows");
-            Note("Off keeps the app installed, but it no longer opens by itself. Counts from the next sign-in.").Margin = new Padding(0, 0, 0, S(4));
-            startupList = Column(Padding.Empty);
-            into.Controls.Add(startupList);
-            await RefreshStartup();
-        }
-
-        async Task RefreshStartup()
-        {
-            if (startupList == null) return;
-            var now = await Run(hw.ReadStartupApps);
-            Fill(startupList, () =>
-            {
-                if (now.Count == 0) Note("None besides parts of Windows and drivers.");
-                foreach (var each in now) { var a = each; AddToggle(a.Name, on => hw.SetStartupApp(a, on), RefreshStartup).Select(a.On); }
-            });
-        }
-
-        FlowLayoutPanel updateList;
-        bool checking;
-
-        Task BuildUpdates()
-        {
-            Heading("Updates");
-            Note("Looks in Dell's list for this model and in Windows Update. It goes online only when you click, and installs nothing.").Margin = new Padding(0, 0, 0, S(4));
-            AddRow(new[] { Choice(true, "Check for updates") }, v => CheckUpdates());
-            updateList = Column(Padding.Empty);
-            into.Controls.Add(updateList);
-            return Task.FromResult(0);
-        }
-
-        async void CheckUpdates()
-        {
-            if (checking) return;
-            checking = true;
-            Say("Asking Dell and Windows Update. This can take a minute…", false);
-            try
-            {
-                var found = await Task.Run((Func<UpdateList>)hw.CheckUpdates); // not through the gate: it is slow, and the other controls should keep working
-                Fill(updateList, () =>
-                {
-                    if (found.Compared > 0) Note("Compared " + found.Compared + " of Dell's packages with this laptop.");
-                    if (found.Items.Count == 0 && found.Problems.Count == 0) Note("Everything found is up to date.");
-                    foreach (var each in found.Items)
-                    {
-                        var u = each; string details = u.Details();
-                        AddLabel(u.Name, theme.Text, 6).Margin = new Padding(0, S(6), 0, 0);
-                        if (details != "") AddLabel(details, theme.Muted);
-                        if (u.Page != null) AddRow(new[] { Choice(u.Page, "Open Dell's page for it") }, OpenSite);
-                    }
-                    if (found.Items.Any(u => u.Page == null)) AddRow(new[] { Choice("ms-settings:windowsupdate", "Open Windows Update") }, OpenWindows);
-                });
-                int n = found.Items.Count;
-                Say(found.Problems.Count > 0 ? string.Join("\n", found.Problems) : n == 0 ? "Up to date." : n + (n == 1 ? " update" : " updates") + " available.", found.Problems.Count > 0);
-            }
-            catch (Exception e) { Say(e.Message, true); }
-            finally { checking = false; }
-        }
-
-        FlowLayoutPanel releaseList;
 
         async void CheckRelease()
         {
-            Say("Asking GitHub\u2026", false);
+            versionRow.Sub = "Asking GitHub\u2026";
             try
             {
                 string latest = await Task.Run((Func<string>)hw.LatestRelease);
                 bool newer = Versions.Newer(latest, App.Version);
-                Fill(releaseList, () => { if (newer) AddRow(new[] { Choice(AppRelease.Page, "Open the page for " + latest) }, OpenSite).Panel.Margin = new Padding(0, S(4), 0, 0); });
-                Say(latest == null ? "Nothing has been released on GitHub yet." : newer ? "Version " + latest + " is out." : "You have the newest version.", false);
+                Fill(releaseList, () => { if (newer) AddLink("Open the page for " + latest, () => OpenSite(AppRelease.Page)); });
+                versionRow.Sub = latest == null ? "Nothing has been released on GitHub yet." : newer ? "Version " + latest + " is out." : "You have the newest version.";
             }
-            catch (Exception e) { Say(e.Message, true); }
-        }
-
-        /// <summary>Opens a web page through the desktop, so that the browser does not get this app's admin rights.</summary>
-        void OpenSite(string address)
-        {
-            try
-            {
-                const int Desktop = 0, DesktopWindow = 8, NeedDispatch = 1;
-                dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("Shell.Application", true));
-                object none = null; int window = 0;
-                dynamic desktop = shell.Windows().FindWindowSW(Desktop, ref none, DesktopWindow, ref window, NeedDispatch);
-                desktop.Document.Application.ShellExecute(address);
-            }
-            catch (Exception e) { Say("The page could not be opened: " + e.Message, true); }
-        }
-
-        async Task BuildSuggestions()
-        {
-            var now = await Run(hw.ReadSuggestions);
-            if (now == null) return;
-            Heading("Windows' tips, promoted apps and offers");
-            AddSwitch("suggestions in Windows", now == true, () => hw.ReadSuggestions() == true, hw.SetSuggestions, "Off", "Shown");
-            Note("In Start, Settings, File Explorer and notifications. Some of it changes at the next sign-in.");
-        }
-
-        readonly Dictionary<SoftwareGroup, Action<SoftwareState>> softwareRows = new Dictionary<SoftwareGroup, Action<SoftwareState>>();
-
-        async Task BuildSoftware()
-        {
-            foreach (var each in SoftwareGroup.All)
-            {
-                var g = each;
-                var now = await Run(() => hw.ReadSoftware(g));
-                if (now == null) continue;
-                Heading(g.Title);
-                var caption = AddLabel("", theme.Muted);
-                ChoiceRow<bool> row = null;
-                softwareRows[g] = d =>
-                {
-                    if (d == null) { caption.Text = "Not installed."; return; }
-                    string size = d.Megabytes >= 1000 ? (d.Megabytes / 1000.0).ToString("0.0") + " GB" : d.Megabytes + " MB";
-                    caption.Text = d.Programs == 0 ? "Not running, so it uses no memory." : d.Programs + (d.Programs == 1 ? " program" : " programs") + ", about " + size + " of memory" + (d.Paused ? ". Click Paused again to end them." : ".");
-                    row.Select(d.Paused);
-                };
-                row = AddRow(new[] { Choice(false, "Running"), Choice(true, "Paused") }, pause =>
-                {
-                    if (pause && MessageBox.Show(this, g.Warning, "XPS Control", MessageBoxButtons.OKCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.OK) return;
-                    Apply(pause ? "Pausing " + g.Name : "Restoring " + g.Name, () => { if (pause) hw.PauseSoftware(g); else hw.RestoreSoftware(g); }, RefreshSoftware,
-                        pause ? "Paused: " + g.Name + "." : g.Name + " can run again. Some of it starts at the next sign-in.");
-                });
-                softwareRows[g](now);
-            }
-        }
-
-        async Task RefreshSoftware()
-        {
-            foreach (var row in softwareRows) { var g = row.Key; row.Value(await Run(() => hw.ReadSoftware(g))); }
-            Fit();
+            catch (Exception e) { versionRow.Sub = ""; Say(e.Message, true); }
         }
 
         [DllImport("user32.dll")] static extern bool RegisterHotKey(IntPtr window, int id, uint modifiers, uint key);
@@ -1742,53 +1545,6 @@ namespace XpsControl
             }, RefreshSound);
         }
 
-        async Task BuildApp()
-        {
-            bool auto = await Run(hw.ReadAutostart);
-            Heading("This app");
-            Note("You have version " + App.Version + ". Looking for a newer one goes online to GitHub, only when you click, and installs nothing.").Margin = new Padding(0, 0, 0, S(4));
-            AddRow(new[] { Choice(true, "Look for a newer version") }, v => CheckRelease());
-            releaseList = Column(Padding.Empty);
-            into.Controls.Add(releaseList);
-            Heading("Start with Windows");
-            Note("Installs this version in Program Files and starts it in the tray. After an update, click On again.").Margin = new Padding(0, 0, 0, S(4));
-            AddSwitch("starting with Windows", auto, hw.ReadAutostart, hw.SetAutostart);
-            Heading("When you click somewhere else");
-            stayOpen = KeepOpen || await Run(() => hw.GetOption("Stay open")) != null;
-            AddSwitch("staying open", stayOpen, () => hw.GetOption("Stay open") != null, on =>
-            {
-                hw.SetOption("Stay open", on ? "1" : null);
-                BeginInvoke((Action)(() => stayOpen = KeepOpen || on));
-            }, "Close to the tray", "Stay open");
-            Note("Closed, the app reads nothing. The live graphs only run while the window is open.");
-            Heading("Keyboard shortcuts");
-            hotkeys = new List<Hotkey>
-            {
-                new Hotkey { Id = 1, Option = "Shortcut", Label = "Next mode: Ctrl+Alt+P", Key = Keys.P, Do = () => SwitchFromOutside(() => Profile.After(Profile.Match(Profile.Read(hw)))) },
-                new Hotkey { Id = 2, Option = "Shortcut rate", Label = "Refresh rate: Ctrl+Alt+R", Key = Keys.R, Do = NextRate },
-                new Hotkey { Id = 3, Option = "Shortcut microphone", Label = "Microphone on or off: Ctrl+Alt+M", Key = Keys.M, Do = SwitchMicrophone },
-                new Hotkey { Id = 4, Option = "Shortcut window", Label = "Open or hide this window: Ctrl+Alt+X", Key = Keys.X, Do = () => { if (Visible) Hide(); else Open(); } }
-            };
-            var problems = new List<string>();
-            foreach (var each in hotkeys)
-            {
-                var h = each; ChoiceRow<bool> row = null;
-                row = AddToggle(h.Label, on => { Invoke((Action)(() => Listen(h, on))); hw.SetOption(h.Option, on ? "1" : null); }, async () => row.Select(await Run(() => hw.GetOption(h.Option)) != null));
-                bool now = await Run(() => hw.GetOption(h.Option)) != null;
-                row.Select(now);
-                if (now) try { Listen(h, true); } catch (HardwareException e) { problems.Add(e.Message); }
-            }
-            if (problems.Count > 0) throw new HardwareException(string.Join(" ", problems));
-        }
-
-        /// <summary>Things this app leaves to the BIOS and to Windows, one click away.</summary>
-        void BuildShortcuts()
-        {
-            Heading("Shortcuts");
-            AddRow(new[] { Choice(true, "BIOS menu…"), Choice(false, "Copy report") }, bios => { if (bios) AskForBios(); else CopyReport(); }).Panel.Margin = new Padding(0, 0, 0, S(4));
-            AddRow(new[] { Choice("ms-settings:windowsupdate", "Windows updates"), Choice("ms-settings:appsfeatures", "Uninstall apps") }, OpenWindows);
-        }
-
         void AskForBios()
         {
             if (MessageBox.Show(this, "Restart into the BIOS menu now?\n\nSave your work first. Changes you make in that menu can stop Windows from starting, so only touch settings you know. A charge limit is usually called Battery Charge Configuration.",
@@ -1798,7 +1554,7 @@ namespace XpsControl
 
         async void CopyReport()
         {
-            Say("Writing the report…", false);
+            toast.Busy("Writing the report…");
             try { Clipboard.SetText(await Run(hw.Report)); Say("Report copied. It has no serial numbers.", false); }
             catch (Exception e) { Say(e.Message, true); }
         }
@@ -1811,71 +1567,10 @@ namespace XpsControl
             catch (Exception e) { Say(e.Message, true); }
         }
 
-        /// <summary>Previews while moving; applies once the mouse is released or the keys have been still for a moment.</summary>
-        TrackBar AddSlider(string name, int min, int max, Action<int> preview, Action<int> apply, int wait = 700)
+        void Open()
         {
-            var t = MakeSlider(name, min, max, preview, apply, wait);
-            into.Controls.Add(t);
-            return t;
-        }
-
-        TrackBar MakeSlider(string name, int min, int max, Action<int> preview, Action<int> apply, int wait)
-        {
-            var t = new TrackBar { AccessibleName = name, Minimum = min, Maximum = max, LargeChange = 5, SmallChange = 1, TickStyle = TickStyle.None, AutoSize = false, Width = RowWidth, Height = S(28), Margin = Padding.Empty, BackColor = theme.Back };
-            var settle = new System.Windows.Forms.Timer { Interval = wait };
-            // Scroll can also fire when the program moves the slider, so it only updates the caption.
-            // A change needs real input: a released mouse button or a slider key. The wheel scrolls the page instead.
-            Action settleSoon = () => { settle.Stop(); settle.Start(); };
-            var keys = new[] { Keys.Left, Keys.Right, Keys.Up, Keys.Down, Keys.PageUp, Keys.PageDown, Keys.Home, Keys.End };
-            t.Scroll += (s, e) => preview(t.Value);
-            t.MouseUp += (s, e) => { if (e.Button == MouseButtons.Left) settleSoon(); };
-            t.KeyUp += (s, e) => { if (keys.Contains(e.KeyCode)) settleSoon(); };
-            t.MouseWheel += (s, e) =>
-            {
-                ((HandledMouseEventArgs)e).Handled = true;
-                view.AutoScrollPosition = new Point(0, Math.Max(0, -view.AutoScrollPosition.Y - e.Delta));
-            };
-            settle.Tick += (s, e) => { if (Control.MouseButtons != MouseButtons.None) return; settle.Stop(); preview(t.Value); apply(t.Value); };
-            return t;
-        }
-
-        /// <summary>A caption with its percentage on the left and a slider on the right.</summary>
-        class SliderLine
-        {
-            public string Name; public Label Caption; public TrackBar Bar;
-            public void Preview(int v) { Caption.Text = Name + " " + v + "%"; }
-            public void Show(int v, bool usable = true) { Bar.Value = Math.Max(Bar.Minimum, Math.Min(Bar.Maximum, v)); Preview(v); Bar.Enabled = usable; }
-        }
-
-        SliderLine AddSliderLine(string name, int min, int max, Action<int> apply)
-        {
-            var line = new SliderLine { Name = name, Caption = new Label { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft, Margin = Padding.Empty, UseMnemonic = false } };
-            line.Bar = MakeSlider(name, min, max, line.Preview, apply, 300);
-            line.Bar.Dock = DockStyle.Fill;
-            var row = new TableLayoutPanel { ColumnCount = 2, RowCount = 1, Width = RowWidth + S(4), Height = S(28), Margin = new Padding(0, S(2), 0, S(2)) };
-            row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 38)); row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 62));
-            row.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            row.Controls.Add(line.Caption); row.Controls.Add(line.Bar);
-            into.Controls.Add(row);
-            return line;
-        }
-
-        void Fit()
-        {
-            var a = Screen.PrimaryScreen.WorkingArea;
-            var want = column.PreferredSize;
-            int around = body.PreferredSize.Height - view.Height, room = a.Height - S(60) - around; // title bar and margins
-            bool tall = want.Height > room;
-            var size = new Size(RowWidth + S(4) + (tall ? SystemInformation.VerticalScrollBarWidth : 0), Math.Min(want.Height, room));
-            if (view.Size != size) view.Size = size;
-            ClientSize = body.PreferredSize;
-            Location = new Point(a.Right - Width - S(10), a.Bottom - Height - S(10));
-        }
-
-        async void Open()
-        {
-            Show(); Fit(); Activate();
-            await Poll();
+            Place(); Show(); Activate();
+            ReadPage();
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)
