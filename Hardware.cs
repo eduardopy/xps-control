@@ -12,7 +12,7 @@ using Microsoft.Win32;
 
 namespace XpsControl
 {
-    static class App { public const string Version = "0.5.0"; }
+    static class App { public const string Version = "0.5.1"; }
 
     /// <summary>A failure whose message is fit to show to the user.</summary>
     class HardwareException : Exception { public HardwareException(string m) : base(m) { } }
@@ -61,8 +61,6 @@ namespace XpsControl
         int? ReadBrightness();              // percent; null: no built-in screen
         void SetBrightness(int percent);
         bool PluggedIn { get; }
-        int? ReadSpeedLimit();              // MHz, 0 is no limit; null: Windows does not offer the setting
-        void SetSpeedLimit(int mhz);
         bool? ReadAutoBrightness();         // null: no light sensor
         void SetAutoBrightness(bool on);
         ColorState ReadColor();             // null: the screen or this Windows version offers no choice
@@ -259,18 +257,18 @@ namespace XpsControl
     enum ScreenRate { Keep, Everyday, Highest }
 
     /// <summary>Prefer: the mode the owner last picked for this power source, which settles it when two modes are alike.</summary>
-    class ModeState { public Guid Power; public bool? Boost; public int? Limit; public RefreshState Screen; public string Prefer; }
+    class ModeState { public Guid Power; public bool? Boost; public RefreshState Screen; public string Prefer; }
 
-    /// <summary>One-click modes: a power mode, CPU boost, speed limit and refresh rate that belong together.</summary>
+    /// <summary>One-click modes: a power mode, CPU boost and refresh rate that belong together.</summary>
     class Profile
     {
-        public string Name; public Guid Power; public bool Boost; public int Limit; public ScreenRate Screen;
+        public string Name; public Guid Power; public bool Boost; public ScreenRate Screen;
 
         public static Profile[] Defaults()
         {
             return new[]
             {
-                new Profile { Name = "Quiet", Power = PowerModes.Efficiency, Boost = false, Limit = 2000, Screen = ScreenRate.Everyday },
+                new Profile { Name = "Quiet", Power = PowerModes.Efficiency, Boost = false, Screen = ScreenRate.Everyday },
                 new Profile { Name = "Balanced", Power = PowerModes.Balanced, Boost = true, Screen = ScreenRate.Keep },
                 new Profile { Name = "Turbo", Power = PowerModes.Performance, Boost = true, Screen = ScreenRate.Highest }
             };
@@ -283,22 +281,22 @@ namespace XpsControl
             get
             {
                 string power = Power == PowerModes.Efficiency ? "Efficiency" : Power == PowerModes.Performance ? "Performance" : "Balanced";
-                return power + " power, boost " + (Boost ? "on" : "off") + (Limit > 0 ? ", CPU held to " + (Limit / 1000.0).ToString("0.#", CultureInfo.InvariantCulture) + " GHz" : "");
+                return power + " power, boost " + (Boost ? "on" : "off");
             }
         }
 
         /// <summary>The owner's own version of a mode, as text for the registry.</summary>
-        public string Save() { return Power + "|" + (Boost ? 1 : 0) + "|" + Limit + "|" + (int)Screen; }
+        public string Save() { return Power + "|" + (Boost ? 1 : 0) + "|" + (int)Screen; }
 
         /// <summary>Null when the text is not something Save wrote.</summary>
         public static Profile Parse(string name, string saved)
         {
             var f = (saved ?? "").Split('|');
-            Guid power; int limit, screen;
-            if (f.Length != 4 || !Guid.TryParse(f[0], out power) || (f[1] != "0" && f[1] != "1") || !int.TryParse(f[2], out limit) || !int.TryParse(f[3], out screen)) return null;
+            Guid power; int screen;
+            if (f.Length != 3 || !Guid.TryParse(f[0], out power) || (f[1] != "0" && f[1] != "1") || !int.TryParse(f[2], out screen)) return null;
             if (power != PowerModes.Efficiency && power != PowerModes.Balanced && power != PowerModes.Performance) return null;
-            if (limit != 0 && (limit < 1000 || limit > 6000) || !Enum.IsDefined(typeof(ScreenRate), screen)) return null;
-            return new Profile { Name = name, Power = power, Boost = f[1] == "1", Limit = limit, Screen = (ScreenRate)screen };
+            if (!Enum.IsDefined(typeof(ScreenRate), screen)) return null;
+            return new Profile { Name = name, Power = power, Boost = f[1] == "1", Screen = (ScreenRate)screen };
         }
 
         /// <summary>Where the choice of mode for each power source is kept.</summary>
@@ -318,12 +316,12 @@ namespace XpsControl
             return Screen == ScreenRate.Highest ? s.Rates.Max() : RefreshRules.Everyday(s.Rates);
         }
 
-        public static ModeState Read(IHardware hw) { return new ModeState { Power = hw.ReadPowerMode(), Boost = hw.ReadBoost(), Limit = hw.ReadSpeedLimit(), Screen = hw.ReadRefresh(), Prefer = hw.GetOption(Slot(hw.PluggedIn)) }; }
+        public static ModeState Read(IHardware hw) { return new ModeState { Power = hw.ReadPowerMode(), Boost = hw.ReadBoost(), Screen = hw.ReadRefresh(), Prefer = hw.GetOption(Slot(hw.PluggedIn)) }; }
 
         /// <summary>The mode the laptop is in now; null for any other mix of settings.</summary>
         public static Profile Match(ModeState s)
         {
-            var fits = All.Where(p => p.Power == s.Power && (s.Boost == null || s.Boost == p.Boost) && (s.Limit == null || s.Limit == p.Limit) && (p.RateFor(s.Screen) == null || p.RateFor(s.Screen) == s.Screen.Current)).ToList();
+            var fits = All.Where(p => p.Power == s.Power && (s.Boost == null || s.Boost == p.Boost) && (p.RateFor(s.Screen) == null || p.RateFor(s.Screen) == s.Screen.Current)).ToList();
             return fits.FirstOrDefault(p => p.Name == s.Prefer) ?? fits.FirstOrDefault();
         }
 
@@ -334,7 +332,6 @@ namespace XpsControl
             Action<Action> Try = step => { try { step(); } catch (Exception e) { problems.Add(e.Message); } };
             Try(() => hw.SetPowerMode(Power));
             Try(() => { if (hw.ReadBoost() != null) hw.SetBoost(Boost); });
-            Try(() => { if (hw.ReadSpeedLimit() != null) hw.SetSpeedLimit(Limit); });
             Try(() => { int? hz = RateFor(hw.ReadRefresh()); if (hz != null) hw.SetRefresh(hz.Value); });
             if (problems.Count > 0) throw new HardwareException(Name + " mode is only partly set. " + string.Join(" ", problems));
         }
@@ -349,7 +346,7 @@ namespace XpsControl
         {
             new Look { Name = "Everyday", Color = ScreenColor.Standard, Saving = 1, Note = "Standard color, light power saving on battery." },
             new Look { Name = "True color", Color = ScreenColor.Accurate, Saving = 0, Note = "Colors as intended in every app, no power saving." },
-            new Look { Name = "Movie", Color = ScreenColor.Hdr, Saving = 0, Note = "HDR on, no power saving. Windows may want the charger for this." },
+            new Look { Name = "Movie", Color = ScreenColor.Hdr, Saving = 0, Note = "HDR on, no power saving. Uses more battery." },
             new Look { Name = "Saver", Color = ScreenColor.Standard, Saving = 3, Saver = true, Note = "Standard color, strongest power saving on battery, 60 Hz." }
         };
 
@@ -922,19 +919,6 @@ namespace XpsControl
 
         public bool PluggedIn { get { return System.Windows.Forms.SystemInformation.PowerStatus.PowerLineStatus == System.Windows.Forms.PowerLineStatus.Online; } }
 
-        // ---- CPU speed limit. Laptops with two kinds of cores have a second copy of the setting. ----
-
-        static readonly Guid SpeedLimit = new Guid("75b0ae3f-bce0-45a7-8c89-c9611c25e100"), SpeedLimit2 = new Guid("75b0ae3f-bce0-45a7-8c89-c9611c25e101");
-
-        public int? ReadSpeedLimit() { return (int?)PlanValue(Processor, SpeedLimit); }
-
-        public void SetSpeedLimit(int mhz)
-        {
-            WritePlan(Processor, SpeedLimit, (uint)mhz, "CPU speed limit");
-            if (PlanValue(Processor, SpeedLimit2) != null) WritePlan(Processor, SpeedLimit2, (uint)mhz, "CPU speed limit");
-            if (ReadSpeedLimit() != mhz) throw new HardwareException("Windows kept its old CPU speed limit.");
-        }
-
         // ---- Automatic brightness ----
 
         static readonly Guid Display = new Guid("7516b95f-f776-4464-8c53-06167f40cc99"), AdaptiveBrightness = new Guid("fbd9aa66-9553-4097-ba44-ed6e9d65eab8");
@@ -1229,7 +1213,7 @@ namespace XpsControl
             }
             System.Threading.Thread.Sleep(150);
             // Some screens only have certain steps, so any move away from the old level counts.
-            if (before != percent && ReadBrightness() == before && Math.Abs(before.Value - percent) > 5) throw new HardwareException("The screen kept its old brightness.");
+            if (before != percent && ReadBrightness() == before && Math.Abs(before.Value - percent) > 5) throw new HardwareException(ReadAutoBrightness() == true ? "Automatic brightness is in charge right now. Choose Manual first." : "The screen kept its old brightness.");
         }
 
         public string ReadBatteryHealth()
@@ -1358,7 +1342,6 @@ namespace XpsControl
             Try("All usable tokens, id@location=value", () => Tokens.List(Tokens.Parse(Get(QueryIfPresent(Wmi, "SELECT * FROM MSSmBios_RawSMBiosTables").FirstOrDefault(), "SMBiosData") as byte[])));
             Try("Screen refresh rate", () => { var s = ReadRefresh(); return s == null ? "one rate only" : s.Current + " Hz of " + string.Join(", ", s.Rates.OrderBy(r => r)) + (s.Auto ? ", auto" : ""); });
             Try("Intel screen power saving on battery", () => { var s = ReadScreenSaving(); return s == null ? "not present" : "level " + s.Level + " of " + s.Max; });
-            Try("CPU speed limit", () => { var v = ReadSpeedLimit(); return v == null ? "not present" : v == 0 ? "none" : v + " MHz"; });
             Try("Automatic brightness", () => { var v = ReadAutoBrightness(); return v == null ? "no light sensor" : v.Value ? "on" : "off"; });
             Try("Color", () => { var s = ReadColor(); return s == null ? "no choice" : s.Mode + " of " + string.Join(", ", s.Modes) + (s.Limited ? ", limited by Windows now" : ""); });
             Try("Wi-Fi", () => { var s = ReadWifi(); return s == null ? "no card" : s.Down + " down, " + s.Up + " up; band setting " + (s.Band ?? "none") + " of " + string.Join(", ", s.Bands.Select(b => b.Key + "=" + b.Value)); });
@@ -1491,11 +1474,9 @@ namespace XpsControl
         public RefreshState ReadRefresh() { return new RefreshState { Current = screen.Current, Auto = screen.Auto, Rates = screen.Rates }; }
         public void SetRefresh(int hz) { Wait(); screen.Auto = hz == 0; if (hz == 0) ApplyAutoRefresh(); else screen.Current = hz; }
         public void ApplyAutoRefresh() { if (screen.Auto) screen.Current = RefreshRules.AutoRate(screen.Rates, PluggedIn); }
-        int limit; bool autoBrightness = true, autostart; string color = ScreenColor.Standard, band = "0";
+        bool autoBrightness = true, autostart; string color = ScreenColor.Standard, band = "0";
         readonly Dictionary<string, string> options = new Dictionary<string, string>();
         public bool PluggedIn { get { return false; } }
-        public int? ReadSpeedLimit() { return limit; }
-        public void SetSpeedLimit(int mhz) { Wait(); limit = mhz; }
         public bool? ReadAutoBrightness() { return autoBrightness; }
         public void SetAutoBrightness(bool on) { Wait(); autoBrightness = on; }
         public ColorState ReadColor() { return new ColorState { Mode = color, Limited = true, Modes = new List<string> { ScreenColor.Standard, ScreenColor.Accurate, ScreenColor.Hdr } }; }

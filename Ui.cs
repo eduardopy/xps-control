@@ -583,7 +583,6 @@ namespace XpsControl
         ChoiceRow<string> editRow;
         ChoiceRow<Guid> powerRow;
         ChoiceRow<bool> boostRow;
-        ChoiceRow<int> limitRow;
         ChoiceRow<ScreenRate> screenRow;
 
         async Task BuildEditor()
@@ -599,11 +598,6 @@ namespace XpsControl
             {
                 Heading("CPU boost");
                 boostRow = AddRow(new[] { Choice(false, "Off (cooler, quieter)"), Choice(true, "On (faster)") }, v => Edit(p => { p.Boost = v; return p; }));
-            }
-            if (now.Limit != null)
-            {
-                Heading("CPU speed limit");
-                limitRow = AddRow(new[] { Choice(0, "None"), Choice(3000, "3 GHz"), Choice(2000, "2 GHz"), Choice(1500, "1.5 GHz") }.Select(c => new KeyValuePair<int, string>(c.Key, c.Value)), v => Edit(p => { p.Limit = v; return p; }));
             }
             if (now.Screen != null)
             {
@@ -640,7 +634,6 @@ namespace XpsControl
             editRow.Select(editing);
             powerRow.Select(p.Power);
             if (boostRow != null) boostRow.Select(p.Boost);
-            if (limitRow != null) limitRow.Select(p.Limit);
             if (screenRow != null) screenRow.Select(p.Screen);
         }
 
@@ -775,7 +768,7 @@ namespace XpsControl
             if (colorRow != null)
             {
                 colorRow.Select(now.Color == null ? "" : now.Color.Mode, now.Color != null);
-                colorNote.Text = "Accurate shows colors as intended in every app. HDR is for HDR video and games." + (now.Color != null && now.Color.Limited ? " Windows is limiting this now, probably because you are on battery." : "");
+                colorNote.Text = "Accurate shows colors as intended in every app. HDR is for HDR video and games.";
             }
             if (savingRow != null) savingRow.Select(now.Saving == null ? 0 : now.Saving.Level, now.Saving != null);
             Fit();

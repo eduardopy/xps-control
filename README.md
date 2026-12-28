@@ -1,4 +1,4 @@
-# XPS Control 0.5.0
+# XPS Control 0.5.1
 
 A small tray app for Dell laptops that puts the useful controls in one compact window: Quiet, Balanced and Turbo modes
 that you can edit, refresh rate, display profiles, brightness, live graphs, Wi-Fi band, an 80% charge alert and pausing
@@ -6,8 +6,8 @@ Dell's background software. Dell thermal modes and charge limits appear on lapto
 One exe of about 150 KB. It uses .NET Framework 4.8, which Windows 11 already includes. No service, no updater,
 no network access, and no polling while the window is hidden. The live graphs stay in memory and are never sent anywhere.
 
-**Status:** the readings were checked on an XPS 13 DX13260. The buttons that change something were tested only with a
-simulated laptop.
+**Status:** modes, refresh rate and display settings were tested on an XPS 13 DX13260. Pausing Dell's software, the Wi-Fi
+band, starting with Windows and following the charger were tested only with a simulated laptop.
 
 - `XpsControl.exe` asks for administrator rights, because Dell's firmware refuses its calls without them.
 - `XpsControl.exe --demo` shows the window with a pretend laptop and changes nothing.
@@ -21,11 +21,11 @@ Before deleting it, choose Balanced, set Dell's software to Running and turn Sta
 
 ## Modes
 
-| Mode | Windows power mode | CPU boost | CPU speed limit | Refresh rate |
-|---|---|---|---|---|
-| Quiet | Efficiency | Off | 2 GHz | 60 Hz |
-| Balanced | Balanced | On | None | Left as it is |
-| Turbo | Performance | On | None | Highest |
+| Mode | Windows power mode | CPU boost | Refresh rate |
+|---|---|---|---|
+| Quiet | Efficiency | Off | 60 Hz |
+| Balanced | Balanced | On | Left as it is |
+| Turbo | Performance | On | Highest |
 
 These are the originals. Change any of them on the Modes page. With Auto refresh rate on, the modes leave the refresh rate alone.
 
@@ -53,7 +53,7 @@ source stays within C# 5. With the .NET SDK, `dotnet build -c Release` works too
 - CPU boost: `PERFBOOSTMODE` in the active power plan. The old values are kept in `HKLM\SOFTWARE\XpsControl`.
 - Refresh rate: Windows' `ChangeDisplaySettingsEx`, on the main screen. The Auto choice is kept in `HKLM\SOFTWARE\XpsControl`.
 - Screen power saving: Intel's Graphics Control Library, `ControlLib.dll`, which comes with the graphics driver.
-- CPU speed limit and automatic brightness: `PROCFREQMAX` and `ADAPTBRIGHT` in the active power plan.
+- Automatic brightness: `ADAPTBRIGHT` in the active power plan. Brightness: `WmiMonitorBrightnessMethods` in `root\wmi`.
 - Screen color: Windows' `DisplayConfigSetDeviceInfo`, for HDR and automatic color management (Windows 11 24H2 or later).
 - Wi-Fi band: the card's own Preferred Band setting, through Windows' `Set-NetAdapterAdvancedProperty`.
 - Start with Windows: a copy in `C:\Program Files\XPS Control` and a scheduled task named XPS Control.

@@ -51,7 +51,6 @@ namespace XpsControl
             };
             Check("modes recognised", mode(PowerModes.Efficiency, false, 60, false) == "Quiet" && mode(PowerModes.Balanced, true, 100, false) == "Balanced" && mode(PowerModes.Performance, true, 120, false) == "Turbo");
             Check("other mixes are no mode", mode(PowerModes.Performance, true, 60, false) == "none" && mode(PowerModes.Efficiency, true, 60, false) == "none");
-            Check("a speed limit must match the mode", Profile.Match(new ModeState { Power = PowerModes.Performance, Boost = true, Limit = 2000 }) == null && Profile.Match(new ModeState { Power = PowerModes.Efficiency, Boost = false, Limit = 2000 }) == Profile.Named("Quiet"));
             Check("shortcut order", Profile.After(null).Name == "Balanced" && Profile.After(Profile.Named("Balanced")).Name == "Turbo" && Profile.After(Profile.Named("Turbo")).Name == "Quiet");
             var alert = new ChargeAlert();
             Check("charge alert once per charge", !alert.Due(79, true) && alert.Due(80, true) && !alert.Due(81, true) && !alert.Due(78, true) && !alert.Due(80, true) && !alert.Due(80, false) && alert.Due(80, true));
@@ -66,13 +65,13 @@ namespace XpsControl
             Check("auto refresh and missing boost do not block a mode", mode(PowerModes.Performance, true, 60, true) == "Turbo" && mode(PowerModes.Efficiency, null, 60, false) == "Quiet");
             var quiet = Profile.Named("Quiet");
             var copy = Profile.Parse("Quiet", quiet.Save());
-            Check("saved mode round trip", copy.Power == quiet.Power && copy.Boost == quiet.Boost && copy.Limit == 2000 && copy.Screen == ScreenRate.Everyday && copy.Note == "Efficiency power, boost off, CPU held to 2 GHz");
+            Check("saved mode round trip", copy.Power == quiet.Power && copy.Boost == quiet.Boost && copy.Screen == ScreenRate.Everyday && copy.Note == "Efficiency power, boost off");
             string guid = PowerModes.Balanced.ToString();
-            Check("damaged saved mode ignored", new[] { null, "", "x|1|0|0", guid + "|2|0|0", guid + "|1|50|0", guid + "|1|0|9", Guid.NewGuid() + "|1|0|0" }.All(s => Profile.Parse("Quiet", s) == null));
+            Check("damaged saved mode ignored", new[] { null, "", "x|1|0", guid + "|2|0", guid + "|1|0|0", guid + "|1|9", Guid.NewGuid() + "|1|0" }.All(s => Profile.Parse("Quiet", s) == null));
             var owner = new DemoHardware(true);
             owner.SetOption("Mode Turbo", Profile.Named("Balanced").Save()); // two modes made alike
             Profile.Load(owner);
-            var alike = new ModeState { Power = PowerModes.Balanced, Boost = true, Limit = 0 };
+            var alike = new ModeState { Power = PowerModes.Balanced, Boost = true };
             string plain = Profile.Match(alike).Name;
             alike.Prefer = "Turbo";
             Check("the picked mode wins between two alike", plain == "Balanced" && Profile.Match(alike).Name == "Turbo");
