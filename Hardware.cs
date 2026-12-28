@@ -7,8 +7,13 @@ using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.Win32;
 
+// This app runs as admin, so no DLL may ever load from the app's own folder, where any program could have put it.
+[assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+
 namespace XpsControl
 {
+    static class App { public const string Version = "0.5.0"; }
+
     /// <summary>A failure whose message is fit to show to the user.</summary>
     class HardwareException : Exception { public HardwareException(string m) : base(m) { } }
 
@@ -38,8 +43,23 @@ namespace XpsControl
     /// <summary>Down and Up are link speeds in Mbps, 0 when not connected. Bands: the driver's value, then its label.</summary>
     class WifiState { public int Index, Down, Up; public string Band; public List<KeyValuePair<string, string>> Bands = new List<KeyValuePair<string, string>>(); }
 
+    /// <summary>One set of live figures; null where the laptop does not say. Watts are below 0 while the battery drains.</summary>
+    class LiveState
+    {
+        public double? Cpu, Ghz, Gpu, Temperature, Watts, Memory, MemoryTotal, Mbps;
+
+        public override string ToString()
+        {
+            Func<string, double?, string, string> f = (name, v, unit) => name + " " + (v == null ? "none" : v.Value.ToString("0.0", CultureInfo.InvariantCulture) + unit);
+            return string.Join("; ", f("CPU", Cpu, "%"), f("at", Ghz, " GHz"), f("graphics", Gpu, "%"), f("warmest", Temperature, " C"), f("battery", Watts, " W"),
+                f("memory", Memory, " GB"), f("of", MemoryTotal, " GB"), f("network", Mbps, " Mbps"));
+        }
+    }
+
     interface IHardware
     {
+        int? ReadBrightness();              // percent; null: no built-in screen
+        void SetBrightness(int percent);
         bool PluggedIn { get; }
         int? ReadSpeedLimit();              // MHz, 0 is no limit; null: Windows does not offer the setting
         void SetSpeedLimit(int mhz);
@@ -69,7 +89,7 @@ namespace XpsControl
         void SetPowerMode(Guid mode);
         bool? ReadBoost();                  // null: Windows does not offer the setting
         void SetBoost(bool on);
-        string ReadLive();                  // cheap enough to repeat every few seconds
+        LiveState ReadLive();               // cheap enough to repeat every few seconds
         string ReadBatteryHealth();         // null: the battery does not say
         DellSoftware ReadDellSoftware();    // null: none installed
         void PauseDellSoftware();
@@ -196,6 +216,14 @@ namespace XpsControl
             return real.Count == 0 ? (int?)null : real.Max();
         }
 
+        /// <summary>Battery flow in watts from Windows' SYSTEM_BATTERY_STATE, below 0 while draining; null without a battery.</summary>
+        public static double? BatteryWatts(byte[] b)
+        {
+            if (b == null || b.Length < 32 || b[1] == 0) return null;
+            int rate = BitConverter.ToInt32(b, 16);
+            return rate == int.MinValue ? (double?)null : rate / 1000.0;
+        }
+
         public static string Health(double design, double full, int? cycles)
         {
             if (design <= 0 || full <= 0) return null;
@@ -230,19 +258,53 @@ namespace XpsControl
 
     enum ScreenRate { Keep, Everyday, Highest }
 
-    class ModeState { public Guid Power; public bool? Boost; public int? Limit; public RefreshState Screen; }
+    /// <summary>Prefer: the mode the owner last picked for this power source, which settles it when two modes are alike.</summary>
+    class ModeState { public Guid Power; public bool? Boost; public int? Limit; public RefreshState Screen; public string Prefer; }
 
-    /// <summary>One-click modes: a power mode, CPU boost and refresh rate that belong together.</summary>
+    /// <summary>One-click modes: a power mode, CPU boost, speed limit and refresh rate that belong together.</summary>
     class Profile
     {
-        public string Name, Note; public Guid Power; public bool Boost; public int Limit; public ScreenRate Screen;
+        public string Name; public Guid Power; public bool Boost; public int Limit; public ScreenRate Screen;
 
-        public static readonly Profile[] All =
+        public static Profile[] Defaults()
         {
-            new Profile { Name = "Quiet", Note = "Windows efficiency mode, CPU boost off, CPU held to 2 GHz", Power = PowerModes.Efficiency, Boost = false, Limit = 2000, Screen = ScreenRate.Everyday },
-            new Profile { Name = "Balanced", Note = "Windows balanced mode, CPU boost on", Power = PowerModes.Balanced, Boost = true, Screen = ScreenRate.Keep },
-            new Profile { Name = "Turbo", Note = "Windows performance mode, CPU boost on", Power = PowerModes.Performance, Boost = true, Screen = ScreenRate.Highest }
-        };
+            return new[]
+            {
+                new Profile { Name = "Quiet", Power = PowerModes.Efficiency, Boost = false, Limit = 2000, Screen = ScreenRate.Everyday },
+                new Profile { Name = "Balanced", Power = PowerModes.Balanced, Boost = true, Screen = ScreenRate.Keep },
+                new Profile { Name = "Turbo", Power = PowerModes.Performance, Boost = true, Screen = ScreenRate.Highest }
+            };
+        }
+
+        public static Profile[] All = Defaults();
+
+        public string Note
+        {
+            get
+            {
+                string power = Power == PowerModes.Efficiency ? "Efficiency" : Power == PowerModes.Performance ? "Performance" : "Balanced";
+                return power + " power, boost " + (Boost ? "on" : "off") + (Limit > 0 ? ", CPU held to " + (Limit / 1000.0).ToString("0.#", CultureInfo.InvariantCulture) + " GHz" : "");
+            }
+        }
+
+        /// <summary>The owner's own version of a mode, as text for the registry.</summary>
+        public string Save() { return Power + "|" + (Boost ? 1 : 0) + "|" + Limit + "|" + (int)Screen; }
+
+        /// <summary>Null when the text is not something Save wrote.</summary>
+        public static Profile Parse(string name, string saved)
+        {
+            var f = (saved ?? "").Split('|');
+            Guid power; int limit, screen;
+            if (f.Length != 4 || !Guid.TryParse(f[0], out power) || (f[1] != "0" && f[1] != "1") || !int.TryParse(f[2], out limit) || !int.TryParse(f[3], out screen)) return null;
+            if (power != PowerModes.Efficiency && power != PowerModes.Balanced && power != PowerModes.Performance) return null;
+            if (limit != 0 && (limit < 1000 || limit > 6000) || !Enum.IsDefined(typeof(ScreenRate), screen)) return null;
+            return new Profile { Name = name, Power = power, Boost = f[1] == "1", Limit = limit, Screen = (ScreenRate)screen };
+        }
+
+        /// <summary>Where the choice of mode for each power source is kept.</summary>
+        public static string Slot(bool pluggedIn) { return pluggedIn ? "PluggedMode" : "BatteryMode"; }
+
+        public static void Load(IHardware hw) { All = Defaults().Select(d => Parse(d.Name, hw.GetOption("Mode " + d.Name)) ?? d).ToArray(); }
 
         public static Profile Named(string name) { return All.FirstOrDefault(p => p.Name == name); }
 
@@ -256,12 +318,13 @@ namespace XpsControl
             return Screen == ScreenRate.Highest ? s.Rates.Max() : RefreshRules.Everyday(s.Rates);
         }
 
-        public static ModeState Read(IHardware hw) { return new ModeState { Power = hw.ReadPowerMode(), Boost = hw.ReadBoost(), Limit = hw.ReadSpeedLimit(), Screen = hw.ReadRefresh() }; }
+        public static ModeState Read(IHardware hw) { return new ModeState { Power = hw.ReadPowerMode(), Boost = hw.ReadBoost(), Limit = hw.ReadSpeedLimit(), Screen = hw.ReadRefresh(), Prefer = hw.GetOption(Slot(hw.PluggedIn)) }; }
 
         /// <summary>The mode the laptop is in now; null for any other mix of settings.</summary>
         public static Profile Match(ModeState s)
         {
-            return All.FirstOrDefault(p => p.Power == s.Power && (s.Boost == null || s.Boost == p.Boost) && (s.Limit == null || s.Limit == p.Limit) && (p.RateFor(s.Screen) == null || p.RateFor(s.Screen) == s.Screen.Current));
+            var fits = All.Where(p => p.Power == s.Power && (s.Boost == null || s.Boost == p.Boost) && (s.Limit == null || s.Limit == p.Limit) && (p.RateFor(s.Screen) == null || p.RateFor(s.Screen) == s.Screen.Current)).ToList();
+            return fits.FirstOrDefault(p => p.Name == s.Prefer) ?? fits.FirstOrDefault();
         }
 
         /// <summary>Tries every part, so that one refusal does not stop the others, then names what failed.</summary>
@@ -274,6 +337,90 @@ namespace XpsControl
             Try(() => { if (hw.ReadSpeedLimit() != null) hw.SetSpeedLimit(Limit); });
             Try(() => { int? hz = RateFor(hw.ReadRefresh()); if (hz != null) hw.SetRefresh(hz.Value); });
             if (problems.Count > 0) throw new HardwareException(Name + " mode is only partly set. " + string.Join(" ", problems));
+        }
+    }
+
+    /// <summary>One-click display profiles: a color mode and Intel's screen power saving that belong together.</summary>
+    class Look
+    {
+        public string Name, Note, Color; public bool Saver; public int Saving; // of 3; other scales are matched by Level
+
+        public static readonly Look[] All =
+        {
+            new Look { Name = "Everyday", Color = ScreenColor.Standard, Saving = 1, Note = "Standard color, light power saving on battery." },
+            new Look { Name = "True color", Color = ScreenColor.Accurate, Saving = 0, Note = "Colors as intended in every app, no power saving." },
+            new Look { Name = "Movie", Color = ScreenColor.Hdr, Saving = 0, Note = "HDR on, no power saving. Windows may want the charger for this." },
+            new Look { Name = "Saver", Color = ScreenColor.Standard, Saving = 3, Saver = true, Note = "Standard color, strongest power saving on battery, 60 Hz." }
+        };
+
+        /// <summary>The profiles this screen can show. Without a choice of color or power saving there is nothing to combine.</summary>
+        public static List<Look> For(ColorState color, ScreenSaving saving)
+        {
+            if (color == null && saving == null) return new List<Look>();
+            return All.Where(l => color == null ? l.Color == ScreenColor.Standard : color.Modes.Contains(l.Color)).ToList();
+        }
+
+        public int Level(int max) { return (int)Math.Ceiling(Saving * max / 3.0); }
+
+        public static Look Match(ColorState color, ScreenSaving saving, RefreshState screen)
+        {
+            return For(color, saving).FirstOrDefault(l => (color == null || color.Mode == l.Color) && (saving == null || saving.Level == l.Level(saving.Max)) &&
+                (!l.Saver || screen == null || screen.Auto || screen.Current == RefreshRules.Everyday(screen.Rates)));
+        }
+
+        /// <summary>Tries every part, then names what failed. Only Saver touches the refresh rate, and Auto wins over it.</summary>
+        public void Apply(IHardware hw)
+        {
+            var problems = new List<string>();
+            Action<Action> Try = step => { try { step(); } catch (Exception e) { problems.Add(e.Message); } };
+            Try(() => { var c = hw.ReadColor(); if (c != null && c.Mode != Color) hw.SetColor(Color); });
+            Try(() => { var s = hw.ReadScreenSaving(); if (s != null && s.Level != Level(s.Max)) hw.SetScreenSaving(Level(s.Max)); });
+            if (Saver) Try(() => { var r = hw.ReadRefresh(); if (r != null && !r.Auto && r.Current != RefreshRules.Everyday(r.Rates)) hw.SetRefresh(RefreshRules.Everyday(r.Rates)); });
+            if (problems.Count > 0) throw new HardwareException(Name + " is only partly set. " + string.Join(" ", problems));
+        }
+    }
+
+    /// <summary>Live figures from Windows' own performance counters. One query stays open, so repeating it is cheap.</summary>
+    class Counters
+    {
+        [DllImport("pdh.dll", CharSet = CharSet.Unicode)] static extern uint PdhOpenQueryW(string source, IntPtr user, out IntPtr query);
+        [DllImport("pdh.dll", CharSet = CharSet.Unicode)] static extern uint PdhAddEnglishCounterW(IntPtr query, string path, IntPtr user, out IntPtr counter);
+        [DllImport("pdh.dll")] static extern uint PdhCollectQueryData(IntPtr query);
+        [DllImport("pdh.dll", CharSet = CharSet.Unicode)] static extern uint PdhGetFormattedCounterArrayW(IntPtr counter, uint format, ref uint size, out uint count, IntPtr items);
+
+        readonly IntPtr query;
+        readonly Dictionary<string, IntPtr> counters = new Dictionary<string, IntPtr>();
+
+        public Counters(params string[] paths)
+        {
+            if (PdhOpenQueryW(null, IntPtr.Zero, out query) != 0) return;
+            foreach (string path in paths)
+            {
+                IntPtr c;
+                if (PdhAddEnglishCounterW(query, path, IntPtr.Zero, out c) == 0) counters[path] = c; // a counter this laptop lacks is left out
+            }
+            Collect();
+        }
+
+        public void Collect() { if (counters.Count > 0) PdhCollectQueryData(query); }
+
+        /// <summary>The value of every instance behind the path; empty when there is none yet.</summary>
+        public List<double> Read(string path)
+        {
+            const uint AsDouble = 0x200, NoCap = 0x8000, MoreData = 0x800007D2;
+            const int ItemSize = 24, Status = 8, Value = 16; // PDH_FMT_COUNTERVALUE_ITEM on 64-bit Windows
+            var values = new List<double>();
+            IntPtr c; uint size = 0, n;
+            if (!counters.TryGetValue(path, out c) || PdhGetFormattedCounterArrayW(c, AsDouble | NoCap, ref size, out n, IntPtr.Zero) != MoreData) return values;
+            IntPtr items = Marshal.AllocHGlobal((int)size);
+            try
+            {
+                if (PdhGetFormattedCounterArrayW(c, AsDouble | NoCap, ref size, out n, items) != 0) return values;
+                for (int i = 0; i < n; i++)
+                    if ((uint)Marshal.ReadInt32(items, i * ItemSize + Status) <= 1) values.Add(BitConverter.Int64BitsToDouble(Marshal.ReadInt64(items, i * ItemSize + Value)));
+                return values;
+            }
+            finally { Marshal.FreeHGlobal(items); }
         }
     }
 
@@ -1024,23 +1171,66 @@ namespace XpsControl
 
         // ---- Readings ----
 
-        public string ReadLive()
+        const string CpuUse = @"\Processor Information(_Total)\% Processor Utility", CpuSpeed = @"\Processor Information(_Total)\% Processor Performance",
+            CpuBase = @"\Processor Information(_Total)\Processor Frequency", GpuUse = @"\GPU Engine(*engtype_3D)\Utilization Percentage", Network = @"\Network Interface(*)\Bytes Received/sec";
+        Counters counters;
+
+        [DllImport("powrprof.dll")] static extern uint CallNtPowerInformation(int level, IntPtr input, uint inputSize, byte[] output, uint outputSize);
+        [DllImport("kernel32.dll")] static extern bool GlobalMemoryStatusEx(byte[] status);
+
+        public LiveState ReadLive()
         {
-            var parts = new List<string>();
-            var cpu = QueryIfPresent(@"root\cimv2", "SELECT PercentProcessorPerformance, ProcessorFrequency FROM Win32_PerfFormattedData_Counters_ProcessorInformation WHERE Name='_Total'").FirstOrDefault();
-            if (cpu != null) parts.Add("CPU " + (Convert.ToDouble(cpu["PercentProcessorPerformance"]) * Convert.ToDouble(cpu["ProcessorFrequency"]) / 100000).ToString("0.0", CultureInfo.InvariantCulture) + " GHz");
-            int? hot = Readings.Warmest(QueryIfPresent(Wmi, "SELECT Temperature FROM EsifDeviceInformation").Select(z => Convert.ToInt32(z["Temperature"])));
-            if (hot != null) parts.Add("warmest sensor " + hot + " °C");
-            var bat = QueryIfPresent(Wmi, "SELECT ChargeRate, DischargeRate, Charging, Discharging FROM BatteryStatus").FirstOrDefault();
-            if (bat != null)
+            if (counters == null)
             {
-                if ((bool)bat["Discharging"]) parts.Add("using " + Watts(bat["DischargeRate"]));
-                else if ((bool)bat["Charging"]) parts.Add("charging at " + Watts(bat["ChargeRate"]));
+                counters = new Counters(CpuUse, CpuSpeed, CpuBase, GpuUse, Network);
+                System.Threading.Thread.Sleep(300); // a rate needs two samples
             }
-            return string.Join("  ·  ", parts);
+            counters.Collect();
+            Func<string, double?> highest = path => { var v = counters.Read(path); return v.Count == 0 ? (double?)null : v.Max(); };
+            var s = new LiveState();
+            double? use = highest(CpuUse), gpu = counters.Read(GpuUse).Select(v => (double?)v).Sum(); // each program has its own share of the graphics
+            s.Cpu = use == null ? null : (double?)Math.Min(100, use.Value); // Windows counts boost as more than 100
+            s.Ghz = highest(CpuSpeed) * highest(CpuBase) / 100000;
+            s.Gpu = gpu == null || counters.Read(GpuUse).Count == 0 ? null : (double?)Math.Min(100, gpu.Value);
+            s.Mbps = highest(Network) * 8 / 1000000;
+            try { s.Temperature = Readings.Warmest(QueryIfPresent(Wmi, "SELECT Temperature FROM EsifDeviceInformation").Select(z => Convert.ToInt32(z["Temperature"]))); }
+            catch (ManagementException) { } // the other figures still count
+            var battery = new byte[32];
+            if (CallNtPowerInformation(5, IntPtr.Zero, 0, battery, 32) == 0) s.Watts = Readings.BatteryWatts(battery);
+            var memory = new byte[64];
+            memory[0] = 64;
+            if (GlobalMemoryStatusEx(memory))
+            {
+                const double GB = 1073741824;
+                s.MemoryTotal = BitConverter.ToUInt64(memory, 8) / GB;
+                s.Memory = s.MemoryTotal - BitConverter.ToUInt64(memory, 16) / GB;
+            }
+            return s;
         }
 
-        static string Watts(object milliwatts) { return (Convert.ToDouble(milliwatts) / 1000).ToString("0.0", CultureInfo.InvariantCulture) + " W"; }
+        // ---- Brightness ----
+
+        public int? ReadBrightness()
+        {
+            object v = Get(QueryIfPresent(Wmi, "SELECT CurrentBrightness FROM WmiMonitorBrightness WHERE Active=TRUE").FirstOrDefault(), "CurrentBrightness");
+            return v == null ? (int?)null : Convert.ToInt32(v);
+        }
+
+        public void SetBrightness(int percent)
+        {
+            int? before = ReadBrightness();
+            var screen = QueryIfPresent(Wmi, "SELECT * FROM WmiMonitorBrightnessMethods WHERE Active=TRUE").FirstOrDefault();
+            if (screen == null || before == null) throw new HardwareException("This screen's brightness cannot be set from here.");
+            using (screen)
+            using (var p = screen.GetMethodParameters("WmiSetBrightness"))
+            {
+                p["Timeout"] = 0u; p["Brightness"] = (byte)Math.Max(0, Math.Min(100, percent));
+                screen.InvokeMethod("WmiSetBrightness", p, null);
+            }
+            System.Threading.Thread.Sleep(150);
+            // Some screens only have certain steps, so any move away from the old level counts.
+            if (before != percent && ReadBrightness() == before && Math.Abs(before.Value - percent) > 5) throw new HardwareException("The screen kept its old brightness.");
+        }
 
         public string ReadBatteryHealth()
         {
@@ -1120,7 +1310,7 @@ namespace XpsControl
 
         public string Report()
         {
-            var sb = new StringBuilder("XPS Control 0.4.0 report (no serial numbers)\r\n");
+            var sb = new StringBuilder("XPS Control " + App.Version + " report (no serial numbers)\r\n");
             Action<string, Func<string>> Try = (title, read) =>
             {
                 string v;
@@ -1142,7 +1332,9 @@ namespace XpsControl
             Try("Charge start/stop", () => Number(ReadInt("CustomChargeStart")) + " / " + Number(ReadInt("CustomChargeStop")));
             Try("Windows power mode", () => ReadPowerMode().ToString());
             Try("CPU boost modes, plugged in/battery", () => { var m = BoostModes(ActiveScheme()); return m == null ? "not present" : m.Item1 + " / " + m.Item2; });
-            Try("Live readings", ReadLive);
+            Try("Live readings", () => ReadLive().ToString());
+            Try("Brightness", () => Number(ReadBrightness()));
+            Try("Modes", () => string.Join("; ", Profile.All.Select(p => p.Name + ": " + p.Note)));
             Try("Battery", () => ReadBatteryHealth() ?? "not reported");
             Try("Temperature zone names", () => string.Join("; ", QueryIfPresent(Wmi, "SELECT InstanceName, Temperature FROM EsifDeviceInformation").Select(z => z["InstanceName"] + "=" + z["Temperature"])));
             Try("Temperature zones", () => string.Join("; ", QueryIfPresent(Wmi, "SELECT * FROM EsifDeviceInformation").Select(z => z["Temperature"] + "")));
@@ -1281,7 +1473,15 @@ namespace XpsControl
         bool boost = true, paused;
         public bool? ReadBoost() { return boost; }
         public void SetBoost(bool on) { Wait(); boost = on; }
-        public string ReadLive() { return "CPU " + (boost ? "3.4" : "1.8") + " GHz  ·  warmest sensor 46 °C  ·  using 7.4 W"; }
+        int step, brightness = 46;
+        public LiveState ReadLive()
+        {
+            Func<double, double, double, double> wave = (middle, swing, pace) => middle + swing * Math.Sin(step / pace) + swing / 3 * Math.Sin(step / 1.3);
+            step++;
+            return new LiveState { Cpu = wave(28, 16, 4), Ghz = boost ? 3.4 : 1.8, Gpu = wave(12, 7, 6), Temperature = Math.Round(wave(46, 4, 9)), Watts = -wave(7.4, 2, 5), Memory = wave(9.1, 0.3, 8), MemoryTotal = 15.6, Mbps = wave(40, 28, 3) };
+        }
+        public int? ReadBrightness() { return brightness; }
+        public void SetBrightness(int percent) { Wait(); brightness = percent; }
         public string ReadBatteryHealth() { return Readings.Health(52000, 50400, 31); }
         public DellSoftware ReadDellSoftware() { return new DellSoftware { Services = 4, Running = paused ? 0 : 4, Programs = paused ? 3 : 17, Megabytes = paused ? 402 : 2251, Paused = paused }; }
         public void PauseDellSoftware() { Wait(); paused = true; }

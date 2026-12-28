@@ -1,0 +1,6 @@
+# Built by build.cmd
+*.exe
+# About one laptop, not about the app
+xps-report.md
+# Old source zips, now in the history
+history/

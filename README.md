@@ -1,10 +1,10 @@
-# XPS Control 0.4.0
+# XPS Control 0.5.0
 
-A small tray app for Dell laptops that puts the useful controls in one window: one-click Quiet, Balanced and Turbo
-modes, a mode for battery and one for plugged in, CPU boost and speed limit, refresh rate, screen color and power
-saving, Wi-Fi band, an 80% charge alert, live readings and pausing Dell's background software. Dell thermal modes and charge limits appear on laptops that offer them.
-One exe of about 130 KB. It uses .NET Framework 4.8, which Windows 11 already includes. No service, no updater,
-no network access, and no polling while the window is hidden.
+A small tray app for Dell laptops that puts the useful controls in one compact window: Quiet, Balanced and Turbo modes
+that you can edit, refresh rate, display profiles, brightness, live graphs, Wi-Fi band, an 80% charge alert and pausing
+Dell's background software. Dell thermal modes and charge limits appear on laptops that offer them.
+One exe of about 150 KB. It uses .NET Framework 4.8, which Windows 11 already includes. No service, no updater,
+no network access, and no polling while the window is hidden. The live graphs stay in memory and are never sent anywhere.
 
 **Status:** the readings were checked on an XPS 13 DX13260. The buttons that change something were tested only with a
 simulated laptop.
@@ -13,8 +13,8 @@ simulated laptop.
 - `XpsControl.exe --demo` shows the window with a pretend laptop and changes nothing.
 - **Copy report** copies what this laptop supports. It only reads, and leaves out serial numbers.
 
-Starting the app only reads, unless you turned on Auto refresh rate or chose a mode for battery or plugged in. Those
-follow the charger while the app runs.
+Starting the app only reads, until you turn on Auto refresh rate or pick a mode. The mode you last picked on battery, or
+plugged in, comes back when the charger changes. Turn that off under Modes, Follow the charger.
 Every change is read back from the laptop, and a refusal is shown. Settings stay after you close or delete the app.
 Before deleting it, choose Balanced, set Dell's software to Running and turn Start with Windows off. Then delete
 `C:\Program Files\XPS Control` as well.
@@ -27,7 +27,16 @@ Before deleting it, choose Balanced, set Dell's software to Running and turn Sta
 | Balanced | Balanced | On | None | Left as it is |
 | Turbo | Performance | On | None | Highest |
 
-With Auto refresh rate on, the modes leave the refresh rate alone.
+These are the originals. Change any of them on the Modes page. With Auto refresh rate on, the modes leave the refresh rate alone.
+
+## Display profiles
+
+| Profile | Color | Intel screen power saving on battery |
+|---|---|---|
+| Everyday | Standard | Low |
+| True color | Accurate | Off |
+| Movie | HDR | Off |
+| Saver | Standard | High, and 60 Hz |
 
 ## Build
 
