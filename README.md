@@ -1,12 +1,12 @@
-# XPS Control 0.10.1
+# XPS Control 0.11.0
 
 > **Unofficial and experimental.** Not made, endorsed or supported by Dell, Intel or Microsoft; their names belong to them. It changes real
 > laptop settings and comes without warranty. So far it has been tested on one laptop.
 
-A small tray app for Dell laptops that puts the useful controls in one compact window: Quiet, Balanced and Turbo modes
-that you can edit, what uses the battery, refresh rate, display profiles, brightness, live graphs and fan speed, sleep and lid settings, presence sensing,
+A small tray app for Dell laptops that puts the useful controls in one compact window: Quiet, Balanced and Performance modes
+that you can edit, CPU boost, what uses the battery, refresh rate, display profiles, brightness, live graphs and fan speed, sleep and lid settings, presence sensing,
 touchpad, sound, picture settings, Wi-Fi band, an 80% charge alert, automatic modes, an update check, startup apps, Windows' suggestions and pausing Dell's and Intel's background software. Dell thermal modes and charge limits appear on laptops that offer them.
-One exe of about 320 KB. It uses .NET Framework 4.8, which Windows 11 already includes. No service, and no
+One exe of about 330 KB. It uses .NET Framework 4.8, which Windows 11 already includes. No service, and no
 network access unless you click Check for updates or Look for a newer version. While the window is hidden it checks only the battery and the mode in use, once a minute, and only if you turned on the charge alert, Quiet at low battery or the comparison of modes. The live graphs stay in memory and are never sent anywhere.
 
 **Status:** modes, refresh rate, display, power, presence, touchpad, sound and Intel settings, and pausing software, were tested on an XPS 13
@@ -20,7 +20,7 @@ Starting the app only reads, until you turn on Auto refresh rate or pick a mode.
 plugged in, comes back when the charger changes. Turn that off under Modes, Follow the charger.
 The window closes to the tray when you click somewhere else, unless you choose Stay open on the System page.
 Every change is read back from the laptop, and a refusal is shown. Settings stay after you close or delete the app.
-Before deleting it, choose Balanced, set Dell's software to Running and turn Start with Windows off. Then delete
+Before deleting it, choose Balanced and turn CPU boost on, both on battery and plugged in, set Dell's software to Running and turn Start with Windows off. Then delete
 `C:\Program Files\XPS Control` as well.
 
 ## Tested laptops
@@ -41,14 +41,22 @@ driver that comes with Dell's apps, and the Home page then shows the download sp
 
 ## Modes
 
-| Mode | Windows power mode | CPU boost | Refresh rate |
-|---|---|---|---|
-| Quiet | Efficiency | Off | 60 Hz |
-| Balanced | Balanced | On | Left as it is |
-| Turbo | Performance | On | Highest |
+| Mode | Windows power mode | Refresh rate |
+|---|---|---|
+| Quiet | Efficiency | 60 Hz |
+| Balanced | Balanced | Left as it is |
+| Performance | Performance | Highest |
+
+**CPU boost** is a switch of its own on the Home page, and the modes leave it alone. On the Modes page you can still tie it to a mode. On the tested
+laptop, boost off holds the CPU at 1.4 GHz under full load instead of about 3 GHz. Until 0.10 the modes set it: Quiet turned it off, and Performance was called Turbo.
 
 The power mode is the one in Windows' own settings, and like there, it and the boost count for one power source: on battery or plugged in.
 These are the originals. Change any of them on the Modes page. With Auto refresh rate on, the modes leave the refresh rate alone.
+
+## Tray menu
+
+Right-click the icon for the CPU, temperature, fan and battery at this moment, the modes, CPU boost, the refresh rate and the microphone. The readings are
+taken only while the menu is open.
 
 ## Display profiles
 

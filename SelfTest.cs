@@ -49,9 +49,10 @@ namespace XpsControl
                 var m = Profile.Match(new ModeState { Power = p, Boost = b, Screen = new RefreshState { Current = hz, Auto = auto, Rates = panel.Rates } });
                 return m == null ? "none" : m.Name;
             };
-            Check("modes recognised", mode(PowerModes.Efficiency, false, 60, false) == "Quiet" && mode(PowerModes.Balanced, true, 100, false) == "Balanced" && mode(PowerModes.Performance, true, 120, false) == "Turbo");
-            Check("other mixes are no mode", mode(PowerModes.Performance, true, 60, false) == "none" && mode(PowerModes.Efficiency, true, 60, false) == "none");
-            Check("shortcut order", Profile.After(null).Name == "Balanced" && Profile.After(Profile.Named("Balanced")).Name == "Turbo" && Profile.After(Profile.Named("Turbo")).Name == "Quiet");
+            Check("modes recognised", mode(PowerModes.Efficiency, false, 60, false) == "Quiet" && mode(PowerModes.Balanced, true, 100, false) == "Balanced" && mode(PowerModes.Performance, true, 120, false) == "Performance");
+            Check("boost does not change the mode", mode(PowerModes.Efficiency, true, 60, false) == "Quiet" && mode(PowerModes.Balanced, false, 100, false) == "Balanced" && mode(PowerModes.Performance, false, 120, false) == "Performance");
+            Check("other mixes are no mode", mode(PowerModes.Performance, true, 60, false) == "none" && mode(PowerModes.Efficiency, true, 120, false) == "none");
+            Check("shortcut order", Profile.After(null).Name == "Balanced" && Profile.After(Profile.Named("Balanced")).Name == "Performance" && Profile.After(Profile.Named("Performance")).Name == "Quiet");
             var alert = new ChargeAlert();
             Check("charge alert once per charge", !alert.Due(79, true) && alert.Due(80, true) && !alert.Due(81, true) && !alert.Due(78, true) && !alert.Due(80, true) && !alert.Due(80, false) && alert.Due(80, true));
             var bands = WifiBands.Choices(new[] { "1. No Preference", "2. Prefer 2.4GHz band", "3. Prefer 5GHz band", "4. Prefer 6GHz band", "5. Prefer 5GHz + 6GHz band" }, new[] { "0", "1", "2", "3", "4" }); // the DX13260's card
@@ -62,22 +63,24 @@ namespace XpsControl
             var task = new System.Xml.XmlDocument();
             task.LoadXml(Autostart.Xml("S-1-5-21-1", @"C:\Program Files\A & B\X.exe").Substring(41));
             Check("startup task", task.GetElementsByTagName("Command")[0].InnerText == @"C:\Program Files\A & B\X.exe" && task.GetElementsByTagName("DisallowStartIfOnBatteries")[0].InnerText == "false" && Autostart.Folder.StartsWith(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles)));
-            Check("auto refresh and missing boost do not block a mode", mode(PowerModes.Performance, true, 60, true) == "Turbo" && mode(PowerModes.Efficiency, null, 60, false) == "Quiet");
+            Check("auto refresh and missing boost do not block a mode", mode(PowerModes.Performance, true, 60, true) == "Performance" && mode(PowerModes.Efficiency, null, 60, false) == "Quiet");
             var quiet = Profile.Named("Quiet");
             var copy = Profile.Parse("Quiet", quiet.Save());
-            Check("saved mode round trip", copy.Power == quiet.Power && copy.Boost == quiet.Boost && copy.Screen == ScreenRate.Everyday && copy.Note == "Efficiency power, boost off");
+            Check("saved mode round trip", copy.Power == quiet.Power && copy.Boost == quiet.Boost && copy.Screen == ScreenRate.Everyday && copy.Note == "Efficiency power");
+            var tied = Profile.Parse("Quiet", new Profile { Power = PowerModes.Efficiency, Boost = false }.Save());
+            Check("boost can still be tied to a mode", tied.Boost == false && tied.Note == "Efficiency power, boost off" && Profile.Parse("Quiet", PowerModes.Efficiency + "|1|0").Boost == true && Profile.Parse("Quiet", PowerModes.Efficiency + "|x|0") == null);
             string guid = PowerModes.Balanced.ToString();
             Check("damaged saved mode ignored", new[] { null, "", "x|1|0", guid + "|2|0", guid + "|1|0|0", guid + "|1|9", Guid.NewGuid() + "|1|0" }.All(s => Profile.Parse("Quiet", s) == null));
             var owner = new DemoHardware(true);
-            owner.SetOption("Mode Turbo", Profile.Named("Balanced").Save()); // two modes made alike
+            owner.SetOption("Mode Turbo", Profile.Named("Balanced").Save()); // two modes made alike, one under its name until 0.10
             Profile.Load(owner);
             var alike = new ModeState { Power = PowerModes.Balanced, Boost = true };
             string plain = Profile.Match(alike).Name;
             alike.Prefer = "Turbo";
-            Check("the picked mode wins between two alike", plain == "Balanced" && Profile.Match(alike).Name == "Turbo");
+            Check("the picked mode wins between two alike", plain == "Balanced" && Profile.Match(alike).Name == "Performance");
             owner.SetOption("Mode Turbo", null);
             Profile.Load(owner);
-            Check("original mode comes back", Profile.Named("Turbo").Power == PowerModes.Performance);
+            Check("original mode comes back", Profile.Named("Turbo").Power == PowerModes.Performance && Profile.Named("Performance") == Profile.Named("Turbo") && Profile.Named(null) == null);
             var all3 = new ColorState { Mode = "Standard", Modes = new List<string> { "Standard", "Accurate", "HDR" } };
             Check("display profiles offered", Look.For(all3, null).Count == 4 && Look.For(null, new ScreenSaving { Max = 3 }).Count == 2 && Look.For(null, null).Count == 0);
             Check("display profile levels", Look.All[0].Level(3) == 1 && Look.All[3].Level(3) == 3 && Look.All[0].Level(1) == 1 && Look.All[1].Level(5) == 0);
@@ -153,14 +156,15 @@ namespace XpsControl
             WindowsUpdates.Describe(firmware, @"UEFI\RES_{X}", "0.1.6.0", "1.6.0"); WindowsUpdates.Describe(other, @"USB\X", null, "1.6.0");
             Check("BIOS recognised in Windows Update", firmware.Name == "BIOS" && firmware.Installed == "1.6.0" && firmware.Offered == "1.6.1" && other.Name == "Apple, Inc. USBDevice" && other.Offered == "552.0.0.0" && other.Installed == null);
             var appRules = AppRule.Parse("game.exe|Turbo\nGAME.EXE|Quiet\nx.exe|Nonsense\n|Quiet\nbad");
-            Check("app rules round trip", appRules.Count == 1 && AppRule.For(appRules, "Game.exe").Mode == "Turbo" && AppRule.For(appRules, "other.exe") == null && AppRule.Save(appRules) == "game.exe|Turbo" && AppRule.Parse(null).Count == 0);
+            Check("app rules round trip", appRules.Count == 1 && AppRule.For(appRules, "Game.exe").Mode == "Performance" && AppRule.For(appRules, "other.exe") == null && AppRule.Save(appRules) == "game.exe|Performance" && AppRule.Parse(null).Count == 0);
             var weak = new LowBattery();
             Check("low battery acts once per charge", !weak.Due(40, false, 30) && weak.Due(30, false, 30) && !weak.Due(29, false, 30) && !weak.Due(33, false, 30) && !weak.Due(28, false, 30) && !weak.Due(28, true, 30) && weak.Due(28, false, 30));
             var pretend = new DemoHardware(true); pretend.SetBoost(false); pretend.SetRefresh(48);
             var mine = Profile.Read(pretend);
-            Profile.Named("Turbo").Apply(pretend); bool turbo = pretend.ReadRefresh().Current == 120 && pretend.ReadBoost() == true;
+            Profile.Named("Turbo").Apply(pretend); bool turbo = pretend.ReadRefresh().Current == 120 && pretend.ReadBoost() == false; pretend.SetBoost(true);
             Profile.Restore(pretend, mine);
-            Check("own mix comes back after an app closes", turbo && Profile.Match(mine) == null && pretend.ReadBoost() == false && pretend.ReadRefresh().Current == 48 && pretend.ReadPowerMode() == mine.Power);
+            Check("own mix comes back after an app closes", turbo && Profile.Match(mine).Name == "Balanced" && pretend.ReadBoost() == false && pretend.ReadRefresh().Current == 48 && pretend.ReadPowerMode() == mine.Power);
+            Check("menu readings, without what is missing", MainForm.LiveLine(new LiveState()) == "No live readings" && MainForm.LiveLine(new LiveState { Fan = 0 }) == "fan off" && MainForm.LiveLine(new LiveState { Cpu = 12, Fan = 2100 }).StartsWith("CPU 12%  "));
             Check("saved boost kept for each power source", SavedBoost.With("4|2", true, 1) == "1|2" && SavedBoost.With("4|2", false, 1) == "4|1" && SavedBoost.With(null, false, 4) == "2|4" && SavedBoost.Read("0|3").Equals(Tuple.Create(2u, 3u)) && SavedBoost.Read("x").Equals(Tuple.Create(2u, 2u)));
             var cable = new DemoHardware(true); Profile.Named("Quiet").Apply(cable); cable.Charger = true;
             Check("a mode counts for one power source", Profile.Read(cable).PluggedIn && cable.ReadBoost() == true && cable.ReadPowerMode() == PowerModes.Balanced);

@@ -367,6 +367,9 @@ namespace XpsControl
             tray = new NotifyIcon { Icon = Icon, Text = "XPS Control", Visible = true, ContextMenuStrip = new ContextMenuStrip() };
             tray.ContextMenuStrip.Items.Add("Open", null, (s, e) => Open());
             tray.ContextMenuStrip.Items.Add("Exit", null, (s, e) => { exiting = true; Close(); });
+            tray.ContextMenuStrip.Opening += (s, e) => { menuTimer.Start(); RefreshMenu(); };
+            tray.ContextMenuStrip.Closed += (s, e) => menuTimer.Stop(); // nothing is read once it is closed
+            menuTimer.Tick += (s, e) => RefreshMenu();
             tray.MouseClick += (s, e) => { if (e.Button != MouseButtons.Left) return; if (Visible) Hide(); else if (sinceLeft == null || sinceLeft.ElapsedMilliseconds > 600) Open(); }; // the click on the icon may be what closed it
             leaving.Tick += (s, e) => { leaving.Stop(); if (Visible && !stayOpen && LeftForAnother()) { Hide(); sinceLeft = System.Diagnostics.Stopwatch.StartNew(); } };
             Deactivate += (s, e) => leaving.Start();
@@ -592,25 +595,122 @@ namespace XpsControl
             ShowHeader();
             if (polling || !Visible || page != Page.Home || tiles.Count == 0) return;
             polling = true;
-            try { ShowLive(await Run(hw.ReadLive)); }
+            try { ShowLive(await Run((Func<LiveState>)ReadLive)); }
             catch (Exception) { ShowLive(new LiveState()); } // every tile then shows a dash
             finally { polling = false; }
         }
 
-        void ShowHeader()
+        System.Diagnostics.Stopwatch lastLive;
+
+        /// <summary>After a pause, the first reading would be an average over the whole pause, so it is dropped.</summary>
+        LiveState ReadLive()
+        {
+            if (lastLive == null || lastLive.ElapsedMilliseconds > 6000) { hw.ReadLive(); Thread.Sleep(300); }
+            lastLive = System.Diagnostics.Stopwatch.StartNew();
+            return hw.ReadLive();
+        }
+
+        const string Dot = "  \u00B7  ";
+
+        /// <summary>Charge, power source and time left; null without a battery.</summary>
+        static string BatteryLine(string watts = null)
         {
             var p = SystemInformation.PowerStatus;
-            if (p.BatteryLifePercent < 0 || p.BatteryLifePercent > 1) return; // no battery: the model name stays
+            if (p.BatteryLifePercent < 0 || p.BatteryLifePercent > 1) return null;
             bool pluggedIn = p.PowerLineStatus == PowerLineStatus.Online;
             int minutes = pluggedIn || p.BatteryLifeRemaining <= 0 ? 0 : p.BatteryLifeRemaining / 60;
-            header.Text = hw.Model + "  ·  " + Math.Round(p.BatteryLifePercent * 100) + "% " + (pluggedIn ? "plugged in" : "on battery") +
-                (minutes > 0 ? "  ·  " + (minutes >= 60 ? minutes / 60 + " h " : "") + minutes % 60 + " min left" : "");
+            return Math.Round(p.BatteryLifePercent * 100) + "% " + (pluggedIn ? "plugged in" : "on battery") + (watts == null ? "" : Dot + watts) +
+                (minutes > 0 ? Dot + (minutes >= 60 ? minutes / 60 + " h " : "") + minutes % 60 + " min left" : "");
+        }
+
+        void ShowHeader() { string battery = BatteryLine(); if (battery != null) header.Text = hw.Model + Dot + battery; }
+
+        // ---- The menu of the tray icon ----
+
+        readonly System.Windows.Forms.Timer menuTimer = new System.Windows.Forms.Timer { Interval = 2000 }; // runs only while the menu is open
+        ToolStripMenuItem liveItem, batteryItem, boostItem, rateItem, microphoneItem;
+        bool readingMenu;
+
+        /// <summary>What the menu says about the CPU, heat and fan. Leaves out what the laptop does not tell.</summary>
+        public static string LiveLine(LiveState s)
+        {
+            var parts = new List<string>();
+            if (s.Cpu != null) parts.Add("CPU " + Number(s.Cpu) + "%" + (s.Ghz == null ? "" : " at " + Number(s.Ghz, "0.0") + " GHz"));
+            if (s.Temperature != null) parts.Add(Number(s.Temperature) + " \u00B0C");
+            if (s.Fan != null) parts.Add(s.Fan > 0 ? "fan " + Number(s.Fan) + " rpm" : "fan off");
+            return parts.Count == 0 ? "No live readings" : string.Join(Dot, parts);
+        }
+
+        void BuildMenu(ModeState now)
+        {
+            var menu = tray.ContextMenuStrip.Items;
+            var items = new List<ToolStripItem>();
+            liveItem = new ToolStripMenuItem("Reading\u2026", null, (s, e) => Open());
+            batteryItem = new ToolStripMenuItem("", null, (s, e) => Open());
+            items.Add(liveItem); items.Add(batteryItem); items.Add(new ToolStripSeparator());
+            foreach (var p in Profile.All)
+            {
+                string name = p.Name;
+                var item = new ToolStripMenuItem(name + " mode", null, (s, e) => ApplyMode(name)) { Tag = name };
+                modeItems.Add(item); items.Add(item);
+            }
+            items.Add(new ToolStripSeparator());
+            if (now.Boost != null) items.Add(boostItem = new ToolStripMenuItem("CPU boost", null, (s, e) => SwitchBoost()));
+            if (now.Screen != null)
+            {
+                items.Add(rateItem = new ToolStripMenuItem("Refresh rate"));
+                var rates = new List<int> { 0 };
+                if (now.Screen.CanBeDynamic) rates.Add(RefreshState.Dynamically);
+                foreach (int each in rates.Concat(RefreshRules.Choices(now.Screen)))
+                {
+                    int hz = each; string name = RateName(hz);
+                    rateItem.DropDownItems.Add(new ToolStripMenuItem(name, null, (s, e) => FromKeyboard(() => { hw.SetRefresh(hz); return Choice(name, "Screen refresh rate"); }, RefreshModes)) { Tag = hz });
+                }
+            }
+            items.Add(microphoneItem = new ToolStripMenuItem("Mute microphone", null, (s, e) => SwitchMicrophone()));
+            items.Add(new ToolStripSeparator());
+            for (int i = 0; i < items.Count; i++) menu.Insert(i, items[i]); // before Open and Exit
+        }
+
+        static string RateName(int hz) { return hz == 0 ? "Auto" : hz == RefreshState.Dynamically ? "Dynamic" : hz + " Hz"; }
+
+        void SwitchBoost()
+        {
+            FromKeyboard(() =>
+            {
+                bool on = hw.ReadBoost() != true;
+                hw.SetBoost(on);
+                return Choice(on ? "CPU boost on" : "CPU boost off", on ? "Full speed when needed" : "Cooler and quieter, but much slower");
+            }, RefreshModes);
+        }
+
+        /// <summary>Fills in the open menu. The battery shows at once, the rest a moment later.</summary>
+        async void RefreshMenu()
+        {
+            if (liveItem == null || readingMenu) return; // still being built, or slow to answer
+            readingMenu = true;
+            try
+            {
+                string battery = BatteryLine();
+                batteryItem.Visible = battery != null;
+                if (batteryItem.Text == "") batteryItem.Text = battery ?? "";
+                var live = await Run((Func<LiveState>)ReadLive);
+                liveItem.Text = LiveLine(live);
+                if (battery != null) batteryItem.Text = BatteryLine(live.Watts == null || live.Watts == 0 ? null : Number(Math.Abs(live.Watts.Value), "0.0") + (live.Watts > 0 ? " W in" : " W out"));
+                var sound = await Run(hw.ReadSound);
+                microphoneItem.Visible = sound != null && sound.Microphone != null;
+                microphoneItem.Checked = sound != null && sound.MicrophoneMuted;
+                await RefreshModes(); // they may have been changed in Windows
+            }
+            catch (Exception e) { liveItem.Text = e.Message; }
+            finally { readingMenu = false; }
         }
 
         // ---- Home: modes and refresh rate ----
 
         ChoiceRow<string> modeRow;
         ChoiceRow<int> rateRow;
+        ChoiceRow<bool> homeBoost;
         Label modeNote;
         readonly List<ToolStripMenuItem> modeItems = new List<ToolStripMenuItem>();
 
@@ -620,6 +720,12 @@ namespace XpsControl
             Heading("Mode");
             modeRow = AddRow(Profile.All.Select(p => Choice(p.Name, p.Name)), ApplyMode);
             modeNote = Note("");
+            if (now.Boost != null)
+            {
+                Heading("CPU boost");
+                homeBoost = AddRow(new[] { Choice(false, "Off"), Choice(true, "On") }, on => Apply("CPU boost", () => hw.SetBoost(on), RefreshModes, "CPU boost is " + (on ? "on" : "off") + (hw.PluggedIn ? " while plugged in." : " on battery.")));
+                Note("Off is cooler and quieter, but much slower. Windows keeps one setting for battery and one for plugged in; this is the one in use.");
+            }
             if (now.Screen != null)
             {
                 Heading("Screen refresh rate");
@@ -630,16 +736,7 @@ namespace XpsControl
                 Note("Auto: " + now.Screen.Rates.Max() + " Hz plugged in, " + RefreshRules.Everyday(now.Screen.Rates) + " Hz on battery." +
                     (now.Screen.CanBeDynamic ? " Dynamic: " + RefreshRules.Everyday(now.Screen.Rates) + " Hz, faster while you scroll or draw." : ""));
             }
-            var menu = tray.ContextMenuStrip.Items;
-            menu.Insert(1, new ToolStripSeparator());
-            for (int i = 0; i < Profile.All.Length; i++)
-            {
-                string name = Profile.All[i].Name;
-                var item = new ToolStripMenuItem(name + " mode", null, (s, e) => ApplyMode(name)) { Tag = name };
-                modeItems.Add(item);
-                menu.Insert(2 + i, item);
-            }
-            menu.Insert(2 + Profile.All.Length, new ToolStripSeparator());
+            BuildMenu(now);
             ShowModes(now);
         }
 
@@ -680,6 +777,14 @@ namespace XpsControl
             modeNote.Text = mode == null ? "Your own mix of settings. Pick a mode to replace it." : mode.Note + (hz == null ? "." : ", " + hz + " Hz.");
             if (rateRow != null && now.Screen != null) rateRow.Select(now.Screen.Auto ? 0 : now.Screen.Dynamic ? RefreshState.Dynamically : now.Screen.Current);
             foreach (var item in modeItems) item.Checked = mode != null && (string)item.Tag == mode.Name;
+            if (homeBoost != null) homeBoost.Select(now.Boost == true, now.Boost != null);
+            if (boostItem != null) boostItem.Checked = now.Boost == true;
+            if (rateItem != null && now.Screen != null)
+            {
+                int set = now.Screen.Auto ? 0 : now.Screen.Dynamic ? RefreshState.Dynamically : now.Screen.Current;
+                rateItem.Text = "Refresh rate: " + RateName(set);
+                foreach (ToolStripMenuItem item in rateItem.DropDownItems) item.Checked = (int)item.Tag == set;
+            }
             tray.Text = "XPS Control" + (mode == null ? "" : ": " + mode.Name);
             ShowEditor();
         }
@@ -727,7 +832,7 @@ namespace XpsControl
         string editing = "Balanced";
         ChoiceRow<string> editRow;
         ChoiceRow<Guid> powerRow;
-        ChoiceRow<bool> boostRow;
+        ChoiceRow<int> boostRow; // -1: leave it alone
         ChoiceRow<ScreenRate> screenRow;
 
         async Task BuildEditor()
@@ -742,7 +847,7 @@ namespace XpsControl
             if (now.Boost != null)
             {
                 Heading("CPU boost");
-                boostRow = AddRow(new[] { Choice(false, "Off (cooler, quieter)"), Choice(true, "On (faster)") }, v => Edit(p => { p.Boost = v; return p; }));
+                boostRow = AddRow(new[] { Choice(-1, "Leave as it is"), Choice(0, "Off"), Choice(1, "On") }, v => Edit(p => { p.Boost = v < 0 ? (bool?)null : v == 1; return p; }));
             }
             if (now.Screen != null)
             {
@@ -766,8 +871,9 @@ namespace XpsControl
                 var old = Profile.Named(name);
                 bool inUse = Profile.Match(Profile.Read(hw)) == old;
                 var p = change(Profile.Parse(name, old.Save())); // a copy; null goes back to the original
-                hw.SetOption("Mode " + name, p == null ? null : p.Save());
-                hw.SetOption(Drain + name, null); // what was measured no longer describes this mode
+                foreach (string saved in Profile.SavedAs(name)) hw.SetOption("Mode " + saved, null);
+                if (p != null) hw.SetOption("Mode " + name, p.Save());
+                foreach (string slot in DrainSlots(name)) hw.SetOption(slot, null); // what was measured no longer describes this mode
                 Profile.Load(hw);
                 if (inUse) Profile.Named(name).Apply(hw);
             }, RefreshModes, name + " mode is saved.");
@@ -779,7 +885,7 @@ namespace XpsControl
             var p = Profile.Named(editing);
             editRow.Select(editing);
             powerRow.Select(p.Power);
-            if (boostRow != null) boostRow.Select(p.Boost);
+            if (boostRow != null) boostRow.Select(p.Boost == null ? -1 : p.Boost.Value ? 1 : 0);
             if (screenRow != null) screenRow.Select(p.Screen);
         }
 
@@ -882,6 +988,7 @@ namespace XpsControl
                     var now = Profile.Read(hw); var p = Profile.Named(mode);
                     if (Profile.Match(now) == p) return null;
                     p.Apply(hw);
+                    if (p.Boost == null) now.Boost = null; // not touched, so not to be put back either
                     return now;
                 });
                 if (old != null) { popup.Say(mode, why); await RefreshModes(); }
@@ -1017,7 +1124,7 @@ namespace XpsControl
         void AddRule(string program)
         {
             if (AppRule.For(rules, program) != null) { Say(program + " is already in the list.", true); return; }
-            SaveRules(rules.Concat(new[] { new AppRule { Program = program, Mode = "Turbo" } }).ToList());
+            SaveRules(rules.Concat(new[] { new AppRule { Program = program, Mode = "Performance" } }).ToList());
         }
 
         // ---- Display page ----
@@ -1175,7 +1282,9 @@ namespace XpsControl
 
         // ---- Battery page ----
 
-        const string Drain = "Drain ", Measuring = "Compare modes", AppHours = "App list hours";
+        /// <summary>Where a mode's measurements are kept: as usual, then with boost off, which makes a big difference.</summary>
+        static string[] DrainSlots(string mode) { return new[] { Drain + mode, Drain + mode + BoostOff }; }
+        const string BoostOff = ", boost off", Drain = "Drain ", Measuring = "Compare modes", AppHours = "App list hours";
         Label lifeText;
         Bars dayBars, appBars, modeBars;
         ChoiceRow<int> periodRow;
@@ -1226,9 +1335,9 @@ namespace XpsControl
                 BeginInvoke((Action)(() => { measuring = on; WatchBattery(); Measure(); }));
             });
             WatchBattery();
-            modeBars = AddBars(0.24f, 0.46f);
+            modeBars = AddBars(0.42f, 0.42f);
             modeBars.Margin = new Padding(0, S(6), 0, S(4));
-            AddRow(new[] { Choice(true, "Start the comparison over") }, v => Apply("Starting over", () => { foreach (var p in Profile.All) hw.SetOption(Drain + p.Name, null); }, ShowMeasured, "The comparison starts over."));
+            AddRow(new[] { Choice(true, "Start the comparison over") }, v => Apply("Starting over", () => { foreach (string slot in Profile.All.SelectMany(p => DrainSlots(p.Name))) hw.SetOption(slot, null); }, ShowMeasured, "The comparison starts over."));
             await ShowMeasured();
             ShowApps();
         }
@@ -1287,11 +1396,11 @@ namespace XpsControl
 
         async Task ShowMeasured()
         {
-            var now = await Run(() => Profile.All.Select(p => ModeDrain.Parse(hw.GetOption(Drain + p.Name))).ToList());
-            modeBars.Show(now.Select((d, i) =>
+            var now = await Run(() => Profile.All.SelectMany(p => DrainSlots(p.Name)).Select(slot => Tuple.Create(slot, ModeDrain.Parse(hw.GetOption(slot)))).ToList());
+            modeBars.Show(now.Where(m => m.Item2.Hours > 0 || !m.Item1.EndsWith(BoostOff)).Select(m =>
             {
-                double? lasts = d.Lasts(fullWh);
-                return new BarLine { Label = Profile.All[i].Name, First = lasts ?? 0, Text = lasts != null ? Time(lasts.Value) + ", from " + Time(d.Hours) : d.Hours > 0 ? Time(d.Hours) + " measured so far" : "not measured yet" };
+                var d = m.Item2; double? lasts = d.Lasts(fullWh);
+                return new BarLine { Label = m.Item1.Substring(Drain.Length), First = lasts ?? 0, Text = lasts != null ? Time(lasts.Value) + ", from " + Time(d.Hours) : d.Hours > 0 ? Time(d.Hours) + " measured so far" : "not measured yet" };
             }));
             Fit();
         }
@@ -1305,12 +1414,13 @@ namespace XpsControl
                 bool added = await Run(() =>
                 {
                     int? left = hw.ReadBatteryLeft();
-                    var mode = left == null ? null : Profile.Match(Profile.Read(hw));
-                    var more = meter.Step(DateTime.UtcNow, left, mode == null ? null : mode.Name);
+                    var state = left == null ? null : Profile.Read(hw); var mode = state == null ? null : Profile.Match(state);
+                    string slot = mode == null ? null : DrainSlots(mode.Name)[state.Boost == false ? 1 : 0];
+                    var more = meter.Step(DateTime.UtcNow, left, slot);
                     if (more == null) return false;
-                    var all = ModeDrain.Parse(hw.GetOption(Drain + mode.Name));
+                    var all = ModeDrain.Parse(hw.GetOption(slot));
                     all.Hours += more.Hours; all.Wh += more.Wh;
-                    hw.SetOption(Drain + mode.Name, all.Save());
+                    hw.SetOption(slot, all.Save());
                     return true;
                 });
                 if (added && Visible && page == Page.Battery) await ShowMeasured();
@@ -1762,7 +1872,7 @@ namespace XpsControl
             SystemEvents.PowerModeChanged -= PowerChanged;
             foreach (var h in hotkeys) UnregisterHotKey(Handle, h.Id);
             if (front != null) front.Dispose();
-            alertTimer.Stop(); timer.Stop(); popup.Dispose(); tray.Visible = false; tray.Dispose();
+            alertTimer.Stop(); timer.Stop(); menuTimer.Stop(); popup.Dispose(); tray.Visible = false; tray.Dispose();
             base.OnFormClosing(e);
         }
 

@@ -17,7 +17,7 @@ namespace XpsControl
         public static List<AppRule> Parse(string saved)
         {
             return (saved ?? "").Split('\n').Select(line => line.Split('|')).Where(f => f.Length == 2 && f[0].Trim() != "" && Profile.Named(f[1]) != null)
-                .GroupBy(f => f[0], StringComparer.OrdinalIgnoreCase).Select(g => new AppRule { Program = g.First()[0], Mode = g.First()[1] }).ToList();
+                .GroupBy(f => f[0], StringComparer.OrdinalIgnoreCase).Select(g => new AppRule { Program = g.First()[0], Mode = Profile.Named(g.First()[1]).Name }).ToList();
         }
 
         public static AppRule For(IEnumerable<AppRule> rules, string program) { return rules.FirstOrDefault(r => string.Equals(r.Program, program, StringComparison.OrdinalIgnoreCase)); }

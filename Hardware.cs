@@ -15,7 +15,7 @@ using Microsoft.Win32;
 
 namespace XpsControl
 {
-    static class App { public const string Version = "0.10.1"; }
+    static class App { public const string Version = "0.11.0"; }
 
     /// <summary>A failure whose message is fit to show to the user.</summary>
     class HardwareException : Exception { public HardwareException(string m) : base(m) { } }
@@ -311,18 +311,18 @@ namespace XpsControl
         public static string With(string saved, bool pluggedIn, uint mode) { var old = Read(saved); return pluggedIn ? mode + "|" + old.Item2 : old.Item1 + "|" + mode; }
     }
 
-    /// <summary>One-click modes: a power mode, CPU boost and refresh rate that belong together.</summary>
+    /// <summary>One-click modes: a power mode and a refresh rate. Boost is a setting of its own; null leaves it alone, unless the owner ties it to a mode.</summary>
     class Profile
     {
-        public string Name; public Guid Power; public bool Boost; public ScreenRate Screen;
+        public string Name; public Guid Power; public bool? Boost; public ScreenRate Screen;
 
         public static Profile[] Defaults()
         {
             return new[]
             {
-                new Profile { Name = "Quiet", Power = PowerModes.Efficiency, Boost = false, Screen = ScreenRate.Everyday },
-                new Profile { Name = "Balanced", Power = PowerModes.Balanced, Boost = true, Screen = ScreenRate.Keep },
-                new Profile { Name = "Turbo", Power = PowerModes.Performance, Boost = true, Screen = ScreenRate.Highest }
+                new Profile { Name = "Quiet", Power = PowerModes.Efficiency, Screen = ScreenRate.Everyday },
+                new Profile { Name = "Balanced", Power = PowerModes.Balanced, Screen = ScreenRate.Keep },
+                new Profile { Name = "Performance", Power = PowerModes.Performance, Screen = ScreenRate.Highest }
             };
         }
 
@@ -333,30 +333,35 @@ namespace XpsControl
             get
             {
                 string power = Power == PowerModes.Efficiency ? "Efficiency" : Power == PowerModes.Performance ? "Performance" : "Balanced";
-                return power + " power, boost " + (Boost ? "on" : "off");
+                return power + " power" + (Boost == null ? "" : Boost.Value ? ", boost on" : ", boost off");
             }
         }
 
         /// <summary>The owner's own version of a mode, as text for the registry.</summary>
-        public string Save() { return Power + "|" + (Boost ? 1 : 0) + "|" + (int)Screen; }
+        public string Save() { return Power + "|" + (Boost == null ? "-" : Boost.Value ? "1" : "0") + "|" + (int)Screen; }
 
         /// <summary>Null when the text is not something Save wrote.</summary>
         public static Profile Parse(string name, string saved)
         {
             var f = (saved ?? "").Split('|');
             Guid power; int screen;
-            if (f.Length != 3 || !Guid.TryParse(f[0], out power) || (f[1] != "0" && f[1] != "1") || !int.TryParse(f[2], out screen)) return null;
+            if (f.Length != 3 || !Guid.TryParse(f[0], out power) || (f[1] != "0" && f[1] != "1" && f[1] != "-") || !int.TryParse(f[2], out screen)) return null;
             if (power != PowerModes.Efficiency && power != PowerModes.Balanced && power != PowerModes.Performance) return null;
             if (!Enum.IsDefined(typeof(ScreenRate), screen)) return null;
-            return new Profile { Name = name, Power = power, Boost = f[1] == "1", Screen = (ScreenRate)screen };
+            return new Profile { Name = name, Power = power, Boost = f[1] == "-" ? (bool?)null : f[1] == "1", Screen = (ScreenRate)screen };
         }
 
         /// <summary>Where the choice of mode for each power source is kept.</summary>
         public static string Slot(bool pluggedIn) { return pluggedIn ? "PluggedMode" : "BatteryMode"; }
 
-        public static void Load(IHardware hw) { All = Defaults().Select(d => Parse(d.Name, hw.GetOption("Mode " + d.Name)) ?? d).ToArray(); }
+        const string Renamed = "Performance", Before = "Turbo"; // until 0.10
 
-        public static Profile Named(string name) { return All.FirstOrDefault(p => p.Name == name); }
+        /// <summary>The names under which a mode may have been saved, today's first.</summary>
+        public static string[] SavedAs(string name) { return name == Renamed ? new[] { Renamed, Before } : new[] { name }; }
+
+        public static void Load(IHardware hw) { All = Defaults().Select(d => SavedAs(d.Name).Select(n => Parse(d.Name, hw.GetOption("Mode " + n))).FirstOrDefault(p => p != null) ?? d).ToArray(); }
+
+        public static Profile Named(string name) { return All.FirstOrDefault(p => p.Name == (name == Before ? Renamed : name)); }
 
         /// <summary>The next mode for the keyboard shortcut. Any other mix of settings goes to Balanced first.</summary>
         public static Profile After(Profile now) { return now == null ? Named("Balanced") : All[(Array.IndexOf(All, now) + 1) % All.Length]; }
@@ -373,8 +378,8 @@ namespace XpsControl
         /// <summary>The mode the laptop is in now; null for any other mix of settings.</summary>
         public static Profile Match(ModeState s)
         {
-            var fits = All.Where(p => p.Power == s.Power && (s.Boost == null || s.Boost == p.Boost) && (p.RateFor(s.Screen) == null || p.RateFor(s.Screen) == s.Screen.Current)).ToList();
-            return fits.FirstOrDefault(p => p.Name == s.Prefer) ?? fits.FirstOrDefault();
+            var fits = All.Where(p => p.Power == s.Power && (s.Boost == null || p.Boost == null || s.Boost == p.Boost) && (p.RateFor(s.Screen) == null || p.RateFor(s.Screen) == s.Screen.Current)).ToList();
+            return fits.FirstOrDefault(p => p == Named(s.Prefer)) ?? fits.FirstOrDefault();
         }
 
         /// <summary>Tries every part, so that one refusal does not stop the others, then names what failed.</summary>
@@ -383,7 +388,7 @@ namespace XpsControl
             var problems = new List<string>();
             Action<Action> Try = step => { try { step(); } catch (Exception e) { problems.Add(e.Message); } };
             Try(() => hw.SetPowerMode(Power));
-            Try(() => { if (hw.ReadBoost() != null) hw.SetBoost(Boost); });
+            Try(() => { if (Boost != null && hw.ReadBoost() != null) hw.SetBoost(Boost.Value); });
             Try(() => { int? hz = RateFor(hw.ReadRefresh()); if (hz != null) hw.SetRefresh(hz.Value); });
             if (problems.Count > 0) throw new HardwareException(Name + " mode is only partly set. " + string.Join(" ", problems));
         }
@@ -391,7 +396,7 @@ namespace XpsControl
         /// <summary>Puts back settings read earlier, also when they were the owner's own mix.</summary>
         public static void Restore(IHardware hw, ModeState s)
         {
-            new Profile { Name = "The earlier", Power = s.Power, Boost = s.Boost == true, Screen = ScreenRate.Keep }.Apply(hw);
+            new Profile { Name = "The earlier", Power = s.Power, Boost = s.Boost, Screen = ScreenRate.Keep }.Apply(hw);
             var now = hw.ReadRefresh();
             if (now != null && !now.Managed && s.Screen != null && !s.Screen.Managed && now.Current != s.Screen.Current) hw.SetRefresh(s.Screen.Current);
         }
