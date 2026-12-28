@@ -216,4 +216,143 @@ namespace XpsControl
         public int Limit, Min, Max; public bool? LowLatency;
         public List<int> Limits() { return new[] { 0, 30, 60, 90, 120, Limit }.Where(l => l == 0 || (l >= Min && l <= Max)).Distinct().OrderBy(l => l).ToList(); }
     }
+
+    /// <summary>An app that opens at sign-in. Place and Key say where Windows keeps its switch.</summary>
+    class StartupApp { public string Name, Key; public StartupPlace Place; public bool On; }
+
+    enum StartupPlace { User, Machine, Machine32, UserFolder, MachineFolder, Store }
+
+    /// <summary>
+    /// The same switches as Windows' own list of startup apps. An app stays installed and in the list, Windows just skips it.
+    /// Scheduled tasks and services are not in that list, so not here either.
+    /// </summary>
+    static class StartupApps
+    {
+        const string Current = @"Software\Microsoft\Windows\CurrentVersion\", Approved = Current + @"Explorer\StartupApproved\", Classes = @"Software\Classes\Local Settings\" + Current + @"AppModel\";
+        [DllImport("shlwapi.dll", CharSet = CharSet.Unicode)] static extern int SHLoadIndirectString(string source, System.Text.StringBuilder text, int size, IntPtr reserved);
+
+        static RegistryKey Root(StartupPlace p) { return p == StartupPlace.User || p == StartupPlace.UserFolder || p == StartupPlace.Store ? Registry.CurrentUser : Registry.LocalMachine; }
+        static string Switches(StartupPlace p) { return Approved + (p == StartupPlace.Machine32 ? "Run32" : p == StartupPlace.UserFolder || p == StartupPlace.MachineFolder ? "StartupFolder" : "Run"); }
+
+        /// <summary>Windows marks a skipped app with an odd first byte. No mark means on.</summary>
+        public static bool IsOn(byte[] mark) { return mark == null || mark.Length == 0 || mark[0] % 2 == 0; }
+
+        /// <summary>The mark, with the time an app was turned off, as Windows writes it.</summary>
+        public static byte[] Mark(bool on, DateTime now)
+        {
+            var b = new byte[12];
+            b[0] = (byte)(on ? 2 : 3);
+            if (!on) BitConverter.GetBytes(now.ToFileTimeUtc()).CopyTo(b, 4);
+            return b;
+        }
+
+        /// <summary>The program in a command line, or null.</summary>
+        public static string Program(string command)
+        {
+            string c = Environment.ExpandEnvironmentVariables(command ?? "").Trim();
+            if (c.StartsWith("\"")) { int end = c.IndexOf('"', 1); return end < 2 ? null : c.Substring(1, end - 1); }
+            int exe = c.IndexOf(".exe", StringComparison.OrdinalIgnoreCase);
+            return exe < 1 ? null : c.Substring(0, exe + 4);
+        }
+
+        /// <summary>Parts of Windows and of drivers, such as Windows Security and the sound helpers. Turning those off would only break something.</summary>
+        public static bool IsWindows(string program) { return program != null && program.StartsWith(Environment.GetFolderPath(Environment.SpecialFolder.Windows) + @"\", StringComparison.OrdinalIgnoreCase); }
+
+        static string Title(string program, string otherwise)
+        {
+            try
+            {
+                string s = program == null ? null : System.Diagnostics.FileVersionInfo.GetVersionInfo(program).FileDescription;
+                return string.IsNullOrWhiteSpace(s) ? otherwise : s.Trim();
+            }
+            catch (System.IO.IOException) { return otherwise; } // the program is gone
+        }
+
+        public static List<StartupApp> Read()
+        {
+            var found = new List<StartupApp>();
+            foreach (var place in new[] { StartupPlace.User, StartupPlace.Machine, StartupPlace.Machine32 })
+                using (var k = Root(place).OpenSubKey(place == StartupPlace.Machine32 ? @"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run" : Current + "Run"))
+                    foreach (string name in k == null ? new string[0] : k.GetValueNames().Where(n => n != ""))
+                    {
+                        string program = Program(k.GetValue(name) as string);
+                        if (!IsWindows(program)) found.Add(new StartupApp { Name = Title(program, name), Key = name, Place = place });
+                    }
+            foreach (var place in new[] { StartupPlace.UserFolder, StartupPlace.MachineFolder })
+            {
+                string folder = Environment.GetFolderPath(place == StartupPlace.UserFolder ? Environment.SpecialFolder.Startup : Environment.SpecialFolder.CommonStartup);
+                foreach (string file in System.IO.Directory.Exists(folder) ? System.IO.Directory.GetFiles(folder) : new string[0])
+                    if (!file.EndsWith(@"\desktop.ini", StringComparison.OrdinalIgnoreCase)) found.Add(new StartupApp { Name = System.IO.Path.GetFileNameWithoutExtension(file), Key = System.IO.Path.GetFileName(file), Place = place });
+            }
+            foreach (var a in found)
+                using (var k = Root(a.Place).OpenSubKey(Switches(a.Place))) a.On = IsOn(k == null ? null : k.GetValue(a.Key) as byte[]);
+            found.AddRange(ReadStore());
+            if (!Owner.IsHere()) found.RemoveAll(a => Root(a.Place) == Registry.CurrentUser); // somebody else's list
+            return found.OrderBy(a => a.Name, StringComparer.CurrentCultureIgnoreCase).ToList();
+        }
+
+        /// <summary>Store apps have their own switch: 0 never on, 1 turned off by the owner, 2 on. Higher ones are set by an organization.</summary>
+        static List<StartupApp> ReadStore()
+        {
+            var found = new List<StartupApp>();
+            using (var root = Registry.CurrentUser.OpenSubKey(Classes + "SystemAppData"))
+            using (var packages = Registry.CurrentUser.OpenSubKey(Classes + @"Repository\Packages"))
+            {
+                if (root == null || packages == null) return found;
+                var installed = packages.GetSubKeyNames();
+                foreach (string family in root.GetSubKeyNames())
+                {
+                    int cut = family.LastIndexOf('_');
+                    string full = cut < 1 ? null : installed.FirstOrDefault(p => p.StartsWith(family.Substring(0, cut + 1), StringComparison.OrdinalIgnoreCase) && p.EndsWith(family.Substring(cut), StringComparison.OrdinalIgnoreCase));
+                    if (full == null) continue; // left over from an app that is gone
+                    using (var k = root.OpenSubKey(family))
+                        foreach (string task in k.GetSubKeyNames())
+                            using (var t = k.OpenSubKey(task))
+                            {
+                                var state = t.GetValue("State") as int?;
+                                if (state >= 0 && state <= 2) found.Add(new StartupApp { Name = StoreName(packages, full, family.Substring(0, cut)), Key = family + @"\" + task, Place = StartupPlace.Store, On = state == 2 });
+                            }
+                }
+            }
+            return found;
+        }
+
+        static string StoreName(RegistryKey packages, string full, string package)
+        {
+            string name;
+            using (var k = packages.OpenSubKey(full)) name = k.GetValue("DisplayName") as string;
+            const string Resource = "ms-resource:";
+            var tries = new List<string>();
+            if (name != null && name.StartsWith("@")) tries.Add(name);
+            else if (name != null && name.StartsWith(Resource, StringComparison.OrdinalIgnoreCase))
+            {
+                string rest = name.Substring(Resource.Length).TrimStart('/'); // apps write the same thing in several short ways
+                foreach (string at in new[] { name, Resource + "//" + package + "/Resources/" + rest, Resource + "//" + package + "/" + rest }) tries.Add("@{" + full + "?" + at + "}");
+            }
+            else if (!string.IsNullOrWhiteSpace(name)) return name.Trim();
+            foreach (string source in tries)
+            {
+                var text = new System.Text.StringBuilder(256);
+                if (SHLoadIndirectString(source, text, text.Capacity, IntPtr.Zero) == 0 && text.ToString().Trim() != "") return text.ToString().Trim();
+            }
+            return Readable(package);
+        }
+
+        /// <summary>Microsoft.WindowsTerminal becomes Windows Terminal.</summary>
+        public static string Readable(string package) { return System.Text.RegularExpressions.Regex.Replace(package.Substring(package.LastIndexOf('.') + 1), "(?<=[a-z0-9])(?=[A-Z])", " "); }
+
+        public static void Set(StartupApp a, bool on)
+        {
+            if (a.Place == StartupPlace.Store)
+                using (var k = Registry.CurrentUser.OpenSubKey(Classes + @"SystemAppData\" + a.Key, true))
+                {
+                    if (k == null) throw new HardwareException(a.Name + " is no longer installed.");
+                    if (on) k.SetValue("UserEnabledStartupOnce", 1, RegistryValueKind.DWord);
+                    k.SetValue("State", on ? 2 : 1, RegistryValueKind.DWord);
+                }
+            else using (var k = Root(a.Place).CreateSubKey(Switches(a.Place))) k.SetValue(a.Key, Mark(on, DateTime.UtcNow), RegistryValueKind.Binary);
+            var now = Read().FirstOrDefault(x => x.Place == a.Place && x.Key == a.Key);
+            if (now == null || now.On != on) throw new HardwareException("Windows kept its old setting for " + a.Name + ".");
+        }
+    }
 }

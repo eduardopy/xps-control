@@ -161,6 +161,15 @@ namespace XpsControl
             Profile.Named("Turbo").Apply(pretend); bool turbo = pretend.ReadRefresh().Current == 120 && pretend.ReadBoost() == true;
             Profile.Restore(pretend, mine);
             Check("own mix comes back after an app closes", turbo && Profile.Match(mine) == null && pretend.ReadBoost() == false && pretend.ReadRefresh().Current == 48 && pretend.ReadPowerMode() == mine.Power);
+            Check("saved boost kept for each power source", SavedBoost.With("4|2", true, 1) == "1|2" && SavedBoost.With("4|2", false, 1) == "4|1" && SavedBoost.With(null, false, 4) == "2|4" && SavedBoost.Read("0|3").Equals(Tuple.Create(2u, 3u)) && SavedBoost.Read("x").Equals(Tuple.Create(2u, 2u)));
+            var cable = new DemoHardware(true); Profile.Named("Quiet").Apply(cable); cable.Charger = true;
+            Check("a mode counts for one power source", Profile.Read(cable).PluggedIn && cable.ReadBoost() == true && cable.ReadPowerMode() == PowerModes.Balanced);
+            var skipped = StartupApps.Mark(false, new DateTime(2026, 12, 28, 0, 0, 0, DateTimeKind.Utc));
+            Check("startup switch as Windows writes it", skipped.Length == 12 && skipped[0] == 3 && !StartupApps.IsOn(skipped) && StartupApps.IsOn(StartupApps.Mark(true, DateTime.UtcNow)) && StartupApps.IsOn(null) && StartupApps.IsOn(new byte[] { 4, 0, 0 }) && DateTime.FromFileTimeUtc(BitConverter.ToInt64(skipped, 4)).Day == 28);
+            string windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+            Check("program found in a startup command", StartupApps.Program("\"C:\\A b\\c.exe\" /x") == @"C:\A b\c.exe" && StartupApps.Program(@"C:\A b\c.exe -q") == @"C:\A b\c.exe" && StartupApps.Program("%windir%\\y.exe") == windows + @"\y.exe" && StartupApps.Program("\"") == null && StartupApps.Program(null) == null);
+            Check("store app names made readable", StartupApps.Readable("Microsoft.WindowsTerminal") == "Windows Terminal" && StartupApps.Readable("MSTeams") == "MSTeams");
+            Check("Windows and driver helpers are not offered", StartupApps.IsWindows(windows + @"\System32\DriverStore\a.exe") && !StartupApps.IsWindows(windows + @"Apps\a.exe") && !StartupApps.IsWindows(null));
             // Walk every limit to every other, checking each intermediate state Dell would see.
             bool legal = true;
             for (int from = 55; from <= 100; from++)

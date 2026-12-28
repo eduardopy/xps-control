@@ -352,7 +352,7 @@ namespace XpsControl
                 if (next == Page.Display) await RefreshDisplay(); // the brightness keys may have been used
                 if (next == Page.Power) await RefreshPower();
                 if (next == Page.Sound) await RefreshSound(); // the volume keys may have been used
-                if (next == Page.System) await RefreshSoftware();
+                if (next == Page.System) { await RefreshSoftware(); await RefreshStartup(); }
                 if (next == Page.Laptop) { await RefreshLaptop(); await UpdateWifi(); }
             }
             catch (Exception e) { Say(e.Message, true); }
@@ -448,6 +448,7 @@ namespace XpsControl
             await Section("Wi-Fi", Page.Laptop, BuildWifi);
             await Section("Updates", Page.System, BuildUpdates);
             await Section("Background software", Page.System, BuildSoftware);
+            await Section("Startup apps", Page.System, BuildStartup);
             await Section("Windows suggestions", Page.System, BuildSuggestions);
             await Section("This app", Page.System, BuildApp);
             into = pages[Page.System];
@@ -611,6 +612,7 @@ namespace XpsControl
                         return p;
                     });
                     if (set != null) popup.Say(set.Name, set.Note);
+                    await PutBackLater(pluggedIn);
                 }
                 catch (Exception e) { error = e.Message; }
             try
@@ -760,12 +762,12 @@ namespace XpsControl
                 tray.ShowBalloonTip(10000, "Battery at " + level + "%", "You can unplug now. Stopping near 80% is easier on the battery.", ToolTipIcon.Info);
             if (lowLimit > 0 && low.Due(level, pluggedIn, lowLimit))
             {
-                beforeLow = await UseFor("Quiet", "Battery at " + level + "%");
+                beforeLow = await UseFor("Quiet", "Battery at " + level + "%") ?? beforeLow;
             }
-            else if (pluggedIn && beforeLow != null)
+            else if (!pluggedIn && beforeLow != null && level > lowLimit + 5) // plugged in, Windows uses the settings for that anyway
             {
                 var old = beforeLow; beforeLow = null;
-                await PutBack("Quiet", old, "Plugged in, your earlier settings are back");
+                await PutBack("Quiet", old, "Your earlier settings are back");
             }
         }
 
@@ -795,9 +797,22 @@ namespace XpsControl
             catch (Exception e) { Say(e.Message, true); return null; }
         }
 
+        /// <summary>What PutBack could not undo yet, because Windows keeps these settings for each power source.</summary>
+        readonly List<Tuple<string, ModeState, string>> later = new List<Tuple<string, ModeState, string>>();
+
+        async Task PutBackLater(bool pluggedIn)
+        {
+            var due = later.Where(l => l.Item2.PluggedIn == pluggedIn).ToList();
+            if (due.Count == 0) return;
+            later.RemoveAll(due.Contains);
+            bool chosen = await Run(() => hw.GetOption("FollowCharger") != "0" && Profile.Named(hw.GetOption(Profile.Slot(pluggedIn))) != null);
+            if (!chosen) foreach (var l in due) await PutBack(l.Item1, l.Item2, l.Item3); // the mode picked for this source has just been set otherwise
+        }
+
         /// <summary>Undoes UseFor, unless the owner or the charger has changed the mode since.</summary>
         async Task PutBack(string mode, ModeState old, string why)
         {
+            if (old.PluggedIn != hw.PluggedIn) { later.Add(Tuple.Create(mode, old, why)); return; }
             try
             {
                 if (!await Run(() => { if (Profile.Match(Profile.Read(hw)) != Profile.Named(mode)) return false; Profile.Restore(hw, old); return true; })) return;
@@ -1177,6 +1192,28 @@ namespace XpsControl
         }
 
         // ---- System page ----
+
+        FlowLayoutPanel startupList;
+
+        async Task BuildStartup()
+        {
+            Heading("Apps that open with Windows");
+            Note("Off keeps the app installed, but it no longer opens by itself. Counts from the next sign-in.").Margin = new Padding(0, 0, 0, S(4));
+            startupList = Column(Padding.Empty);
+            into.Controls.Add(startupList);
+            await RefreshStartup();
+        }
+
+        async Task RefreshStartup()
+        {
+            if (startupList == null) return;
+            var now = await Run(hw.ReadStartupApps);
+            Fill(startupList, () =>
+            {
+                if (now.Count == 0) Note("None besides parts of Windows and drivers.");
+                foreach (var each in now) { var a = each; AddToggle(a.Name, on => hw.SetStartupApp(a, on), RefreshStartup).Select(a.On); }
+            });
+        }
 
         FlowLayoutPanel updateList;
         bool checking;

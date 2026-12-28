@@ -12,7 +12,7 @@ using Microsoft.Win32;
 
 namespace XpsControl
 {
-    static class App { public const string Version = "0.8.0"; }
+    static class App { public const string Version = "0.9.0"; }
 
     /// <summary>A failure whose message is fit to show to the user.</summary>
     class HardwareException : Exception { public HardwareException(string m) : base(m) { } }
@@ -98,7 +98,7 @@ namespace XpsControl
         void SetChargeLimit(int stop);
         Guid ReadPowerMode();
         void SetPowerMode(Guid mode);
-        bool? ReadBoost();                  // null: Windows does not offer the setting
+        bool? ReadBoost();                  // null: Windows does not offer the setting. Like the power mode, for the power source in use
         void SetBoost(bool on);
         LiveState ReadLive();               // cheap enough to repeat every few seconds
         string ReadBatteryHealth();         // null: the battery does not say
@@ -110,6 +110,8 @@ namespace XpsControl
         SoftwareState ReadSoftware(SoftwareGroup g); // null: none installed
         void PauseSoftware(SoftwareGroup g);
         void RestoreSoftware(SoftwareGroup g);
+        List<StartupApp> ReadStartupApps(); // only what is not part of Windows or a driver
+        void SetStartupApp(StartupApp a, bool on);
         UpdateList CheckUpdates();          // goes online, so only when the owner asks
         string Report();
     }
@@ -276,7 +278,23 @@ namespace XpsControl
     enum ScreenRate { Keep, Everyday, Highest }
 
     /// <summary>Prefer: the mode the owner last picked for this power source, which settles it when two modes are alike.</summary>
-    class ModeState { public Guid Power; public bool? Boost; public RefreshState Screen; public string Prefer; }
+    class ModeState { public bool PluggedIn; public Guid Power; public bool? Boost; public RefreshState Screen; public string Prefer; }
+
+    /// <summary>The boost modes a power plan had before this app turned boost off: plugged in, then on battery.</summary>
+    static class SavedBoost
+    {
+        /// <summary>2 is Windows' usual "aggressive" mode, used where nothing was saved.</summary>
+        public static Tuple<uint, uint> Read(string saved)
+        {
+            uint ac, dc;
+            var f = (saved ?? "").Split('|');
+            if (f.Length != 2 || !uint.TryParse(f[0], out ac) || !uint.TryParse(f[1], out dc)) ac = dc = 2;
+            return Tuple.Create(ac == 0 ? 2 : ac, dc == 0 ? 2 : dc);
+        }
+
+        /// <summary>Changes one side and keeps the other.</summary>
+        public static string With(string saved, bool pluggedIn, uint mode) { var old = Read(saved); return pluggedIn ? mode + "|" + old.Item2 : old.Item1 + "|" + mode; }
+    }
 
     /// <summary>One-click modes: a power mode, CPU boost and refresh rate that belong together.</summary>
     class Profile
@@ -335,7 +353,7 @@ namespace XpsControl
             return Screen == ScreenRate.Highest ? s.Rates.Max() : RefreshRules.Everyday(s.Rates);
         }
 
-        public static ModeState Read(IHardware hw) { return new ModeState { Power = hw.ReadPowerMode(), Boost = hw.ReadBoost(), Screen = hw.ReadRefresh(), Prefer = hw.GetOption(Slot(hw.PluggedIn)) }; }
+        public static ModeState Read(IHardware hw) { return new ModeState { PluggedIn = hw.PluggedIn, Power = hw.ReadPowerMode(), Boost = hw.ReadBoost(), Screen = hw.ReadRefresh(), Prefer = hw.GetOption(Slot(hw.PluggedIn)) }; }
 
         /// <summary>The mode the laptop is in now; null for any other mix of settings.</summary>
         public static Profile Match(ModeState s)
@@ -1322,31 +1340,29 @@ namespace XpsControl
         public bool? ReadBoost()
         {
             var m = BoostModes(ActiveScheme());
-            return m == null ? (bool?)null : m.Item1 != 0 || m.Item2 != 0;
+            return m == null ? (bool?)null : (PluggedIn ? m.Item1 : m.Item2) != 0;
         }
 
+        /// <summary>Only for the power source in use, as Windows does with the power mode. Otherwise Quiet on battery would slow the laptop when plugged in.</summary>
         public void SetBoost(bool on)
         {
             Guid scheme = ActiveScheme(), g = Processor, b = BoostMode;
+            bool pluggedIn = PluggedIn;
             var now = BoostModes(scheme);
             if (now == null) throw new HardwareException("Windows does not offer the CPU boost setting.");
-            uint ac = 0, dc = 0;
+            uint value = 0, was = pluggedIn ? now.Item1 : now.Item2;
             string name = "Boost " + scheme;
             using (var k = Registry.LocalMachine.CreateSubKey(Saved))
             {
-                if (on)
-                {
-                    // Put back what this plan had. 2 is Windows' usual "aggressive" mode, used only if nothing was saved.
-                    var old = (k.GetValue(name) as string ?? "2|2").Split('|');
-                    if (old.Length != 2 || !uint.TryParse(old[0], out ac) || !uint.TryParse(old[1], out dc) || (ac == 0 && dc == 0)) ac = dc = 2;
-                }
-                else if (now.Item1 != 0 || now.Item2 != 0) k.SetValue(name, now.Item1 + "|" + now.Item2);
+                string saved = k.GetValue(name) as string;
+                if (on) { var old = SavedBoost.Read(saved); value = was != 0 ? was : pluggedIn ? old.Item1 : old.Item2; }
+                else if (was != 0) k.SetValue(name, SavedBoost.With(saved, pluggedIn, was));
             }
-            uint e = PowerWriteACValueIndex(IntPtr.Zero, ref scheme, ref g, ref b, ac);
-            if (e == 0) e = PowerWriteDCValueIndex(IntPtr.Zero, ref scheme, ref g, ref b, dc);
+            uint e = pluggedIn ? PowerWriteACValueIndex(IntPtr.Zero, ref scheme, ref g, ref b, value) : PowerWriteDCValueIndex(IntPtr.Zero, ref scheme, ref g, ref b, value);
             if (e == 0) e = PowerSetActiveScheme(IntPtr.Zero, ref scheme); // makes Windows use the new values now
             if (e != 0) throw new HardwareException("Windows refused the CPU boost setting (code " + e + ").");
-            if (ReadBoost() != on) throw new HardwareException("Windows kept its old CPU boost setting.");
+            now = BoostModes(scheme);
+            if (now == null || (pluggedIn ? now.Item1 : now.Item2) != value) throw new HardwareException("Windows kept its old CPU boost setting.");
         }
 
         // ---- Screen ----
@@ -1731,6 +1747,11 @@ namespace XpsControl
             if (problems.Count > 0) throw new HardwareException("Restored, but these start only after a restart: " + string.Join("; ", problems));
         }
 
+        // ---- Startup apps ----
+
+        public List<StartupApp> ReadStartupApps() { return StartupApps.Read(); }
+        public void SetStartupApp(StartupApp a, bool on) { StartupApps.Set(a, on); }
+
         // ---- Updates ----
 
         /// <summary>Hardware ID to driver version, for every device that is present. The lowest version where several share an ID.</summary>
@@ -1821,6 +1842,7 @@ namespace XpsControl
             Try("Screen refresh rate", () => { var s = ReadRefresh(); return s == null ? "one rate only" : s.Current + " Hz of " + string.Join(", ", s.Rates.OrderBy(r => r)) + (s.Auto ? ", auto" : "") + (s.Dynamic ? ", dynamic" : s.CanBeDynamic ? ", can be dynamic" : ""); });
             Try("Picture settings (Intel)", () => { var p = ReadTuning(); return p == null ? "not present" : "strength " + p.Strength + ", contrast " + p.Contrast + ", mid-tones " + p.Midtones + (p.Usable ? "" : ", not in this color mode"); });
             Try("Sound", () => { var a = ReadSound(); return a == null ? "no device" : "speakers " + Number(a.Speakers) + (a.SpeakersMuted ? " muted" : "") + ", microphone " + Number(a.Microphone) + (a.MicrophoneMuted ? " muted" : ""); });
+            Try("Startup apps", () => string.Join("; ", ReadStartupApps().Select(a => a.Name + (a.On ? " on" : " off"))));
             foreach (var g in SoftwareGroup.All)
                 Try(g.Title, () => { var a = ReadSoftware(g); return a == null ? "not installed" : a.Programs + " programs, " + a.Megabytes + " MB, " + a.Running + " of " + a.Services + " services running" + (a.Paused ? ", paused" : ""); });
             Try("Intel screen power saving on battery", () => { var s = ReadScreenSaving(); return s == null ? "not present" : "level " + s.Level + " of " + s.Max; });
@@ -1925,7 +1947,9 @@ namespace XpsControl
     {
         readonly ThermalState thermal = new ThermalState { Supported = (Thermal)15, Current = Thermal.Balanced };
         readonly ChargeState charge = new ChargeState { Mode = "Adaptive", Start = 50, Stop = 80, Supported = new List<string> { "Adaptive", "Standard", "Express", "PrimAcUse", "Custom" } };
-        Guid power = PowerModes.Balanced;
+        public bool Charger; // tests plug it in
+        readonly Guid[] power = { PowerModes.Balanced, PowerModes.Balanced }; readonly bool[] boost = { true, true }; // on battery, plugged in
+        int Source { get { return Charger ? 1 : 0; } }
         static void Wait() { System.Threading.Thread.Sleep(300); }
         readonly bool locked; // like the XPS 13 DX13260, which offers neither thermal modes nor charging control
         public DemoHardware(bool locked) { this.locked = locked; }
@@ -1940,17 +1964,19 @@ namespace XpsControl
         public ChargeState ReadCharge() { return locked ? null : new ChargeState { Mode = charge.Mode, Start = charge.Start, Stop = charge.Stop, Supported = charge.Supported }; }
         public void SetChargeMode(string t) { Wait(); charge.Mode = t; }
         public void SetChargeLimit(int stop) { Wait(); charge.Mode = "Custom"; charge.Stop = stop; charge.Start = ChargeRules.StartFor(stop); }
-        public Guid ReadPowerMode() { return power; }
-        public void SetPowerMode(Guid m) { Wait(); power = m; }
-        bool boost = true;
-        public bool? ReadBoost() { return boost; }
-        public void SetBoost(bool on) { Wait(); boost = on; }
+        public Guid ReadPowerMode() { return power[Source]; }
+        public void SetPowerMode(Guid m) { Wait(); power[Source] = m; }
+        public bool? ReadBoost() { return boost[Source]; }
+        public void SetBoost(bool on) { Wait(); boost[Source] = on; }
+        readonly List<StartupApp> startup = new List<StartupApp> { new StartupApp { Name = "Microsoft Edge", On = true }, new StartupApp { Name = "Microsoft Teams", On = true }, new StartupApp { Name = "Demo Launcher" } };
+        public List<StartupApp> ReadStartupApps() { return startup; }
+        public void SetStartupApp(StartupApp a, bool on) { Wait(); a.On = on; }
         int step, brightness = 46;
         public LiveState ReadLive()
         {
             Func<double, double, double, double> wave = (middle, swing, pace) => middle + swing * Math.Sin(step / pace) + swing / 3 * Math.Sin(step / 1.3);
             step++;
-            return new LiveState { Cpu = wave(28, 16, 4), Ghz = boost ? 3.4 : 1.8, Gpu = wave(12, 7, 6), Temperature = Math.Round(wave(46, 4, 9)), Watts = -wave(7.4, 2, 5), Memory = wave(9.1, 0.3, 8), MemoryTotal = 15.6, Mbps = wave(40, 28, 3), Fan = locked ? (double?)Math.Round(Math.Max(0, wave(1800, 2200, 5))) : null };
+            return new LiveState { Cpu = wave(28, 16, 4), Ghz = boost[Source] ? 3.4 : 1.8, Gpu = wave(12, 7, 6), Temperature = Math.Round(wave(46, 4, 9)), Watts = -wave(7.4, 2, 5), Memory = wave(9.1, 0.3, 8), MemoryTotal = 15.6, Mbps = wave(40, 28, 3), Fan = locked ? (double?)Math.Round(Math.Max(0, wave(1800, 2200, 5))) : null };
         }
         public UpdateList CheckUpdates()
         {
@@ -1981,7 +2007,7 @@ namespace XpsControl
         public void ApplyAutoRefresh() { if (screen.Auto) screen.Current = RefreshRules.AutoRate(screen.Rates, PluggedIn); }
         bool autoBrightness = true, autostart; string color = ScreenColor.Standard, band = "0";
         readonly Dictionary<string, string> options = new Dictionary<string, string>();
-        public bool PluggedIn { get { return false; } }
+        public bool PluggedIn { get { return Charger; } }
         public bool? ReadAutoBrightness() { return autoBrightness; }
         public void SetAutoBrightness(bool on) { Wait(); autoBrightness = on; }
         public ColorState ReadColor() { return new ColorState { Mode = color, Limited = true, Modes = new List<string> { ScreenColor.Standard, ScreenColor.Accurate, ScreenColor.Hdr } }; }
