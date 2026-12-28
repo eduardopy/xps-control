@@ -12,7 +12,7 @@ using Microsoft.Win32;
 
 namespace XpsControl
 {
-    static class App { public const string Version = "0.6.0"; }
+    static class App { public const string Version = "0.7.0"; }
 
     /// <summary>A failure whose message is fit to show to the user.</summary>
     class HardwareException : Exception { public HardwareException(string m) : base(m) { } }
@@ -28,11 +28,11 @@ namespace XpsControl
         public int? Start, Stop;            // only meaningful for "Custom"
     }
 
-    /// <summary>Dell's background programs on this laptop. Paused: this app holds the settings needed to restore them.</summary>
-    class DellSoftware { public int Services, Running, Programs; public long Megabytes; public bool Paused; }
+    /// <summary>One group of background programs. Paused: this app holds the settings needed to restore them.</summary>
+    class SoftwareState { public int Services, Running, Programs; public long Megabytes; public bool Paused; }
 
-    /// <summary>Refresh rates the main screen offers at its current size. Auto: this app follows the charger.</summary>
-    class RefreshState { public int Current; public bool Auto; public List<int> Rates = new List<int>(); }
+    /// <summary>Refresh rates the main screen offers at its current size. Auto: this app follows the charger. Dynamic: Windows speeds up while scrolling.</summary>
+    class RefreshState { public const int Dynamically = -1; public int Current; public bool Auto, Dynamic, CanBeDynamic; public bool Managed { get { return Auto || Dynamic; } } public List<int> Rates = new List<int>(); }
 
     /// <summary>Intel's power saving for the built-in screen while on battery. Level 0 is off.</summary>
     class ScreenSaving { public int Level, Max; }
@@ -72,7 +72,7 @@ namespace XpsControl
         string GetOption(string name);      // this app's own choices; null: not set
         void SetOption(string name, string value);
         RefreshState ReadRefresh();         // null: the screen has only one rate
-        void SetRefresh(int hz);            // 0 turns on Auto
+        void SetRefresh(int hz);            // 0 turns on Auto, RefreshState.Dynamically Windows' own dynamic rate
         void ApplyAutoRefresh();            // does nothing unless Auto is on
         ScreenSaving ReadScreenSaving();    // null: no Intel driver, or the screen has no such control
         void SetScreenSaving(int level);
@@ -102,9 +102,14 @@ namespace XpsControl
         void SetBoost(bool on);
         LiveState ReadLive();               // cheap enough to repeat every few seconds
         string ReadBatteryHealth();         // null: the battery does not say
-        DellSoftware ReadDellSoftware();    // null: none installed
-        void PauseDellSoftware();
-        void RestoreDellSoftware();
+        ColorTuning ReadTuning();           // null: no Intel driver with these controls
+        void SetTuning(ColorTuning t);
+        SoundState ReadSound();             // null: no sound device
+        void SetVolume(bool microphone, int percent);
+        void SetMute(bool microphone, bool mute);
+        SoftwareState ReadSoftware(SoftwareGroup g); // null: none installed
+        void PauseSoftware(SoftwareGroup g);
+        void RestoreSoftware(SoftwareGroup g);
         string Report();
     }
 
@@ -322,10 +327,10 @@ namespace XpsControl
         /// <summary>The next mode for the keyboard shortcut. Any other mix of settings goes to Balanced first.</summary>
         public static Profile After(Profile now) { return now == null ? Named("Balanced") : All[(Array.IndexOf(All, now) + 1) % All.Length]; }
 
-        /// <summary>The rate this mode sets; null when it leaves the screen alone. Auto refresh always wins.</summary>
+        /// <summary>The rate this mode sets; null when it leaves the screen alone. Auto and Dynamic always win.</summary>
         public int? RateFor(RefreshState s)
         {
-            if (s == null || s.Auto || Screen == ScreenRate.Keep) return null;
+            if (s == null || s.Managed || Screen == ScreenRate.Keep) return null;
             return Screen == ScreenRate.Highest ? s.Rates.Max() : RefreshRules.Everyday(s.Rates);
         }
 
@@ -375,7 +380,7 @@ namespace XpsControl
         public static Look Match(ColorState color, ScreenSaving saving, RefreshState screen)
         {
             return For(color, saving).FirstOrDefault(l => (color == null || color.Mode == l.Color) && (saving == null || saving.Level == l.Level(saving.Max)) &&
-                (!l.Saver || screen == null || screen.Auto || screen.Current == RefreshRules.Everyday(screen.Rates)));
+                (!l.Saver || screen == null || screen.Managed || screen.Current == RefreshRules.Everyday(screen.Rates)));
         }
 
         /// <summary>Tries every part, then names what failed. Only Saver touches the refresh rate, and Auto wins over it.</summary>
@@ -385,7 +390,7 @@ namespace XpsControl
             Action<Action> Try = step => { try { step(); } catch (Exception e) { problems.Add(e.Message); } };
             Try(() => { var c = hw.ReadColor(); if (c != null && c.Mode != Color) hw.SetColor(Color); });
             Try(() => { var s = hw.ReadScreenSaving(); if (s != null && s.Level != Level(s.Max)) hw.SetScreenSaving(Level(s.Max)); });
-            if (Saver) Try(() => { var r = hw.ReadRefresh(); if (r != null && !r.Auto && r.Current != RefreshRules.Everyday(r.Rates)) hw.SetRefresh(RefreshRules.Everyday(r.Rates)); });
+            if (Saver) Try(() => { var r = hw.ReadRefresh(); if (r != null && !r.Managed && r.Current != RefreshRules.Everyday(r.Rates)) hw.SetRefresh(RefreshRules.Everyday(r.Rates)); });
             if (problems.Count > 0) throw new HardwareException(Name + " is only partly set. " + string.Join(" ", problems));
         }
     }
@@ -617,6 +622,8 @@ namespace XpsControl
         [DefaultDllImportSearchPaths(System32)] [DllImport(Dll, CallingConvention = C)] static extern int ctlSetPowerOptimizationSetting(IntPtr output, byte[] settings);
         [DefaultDllImportSearchPaths(System32)] [DllImport(Dll, CallingConvention = C)] static extern int ctlGetLACEConfig(IntPtr output, byte[] config);
         [DefaultDllImportSearchPaths(System32)] [DllImport(Dll, CallingConvention = C)] static extern int ctlSetLACEConfig(IntPtr output, byte[] config);
+        [DefaultDllImportSearchPaths(System32)] [DllImport(Dll, CallingConvention = C)] static extern int ctlPixelTransformationGetConfig(IntPtr output, byte[] config);
+        [DefaultDllImportSearchPaths(System32)] [DllImport(Dll, CallingConvention = C)] static extern int ctlPixelTransformationSetConfig(IntPtr output, byte[] config);
         [DefaultDllImportSearchPaths(System32)] [DllImport(Dll, CallingConvention = C)] static extern int ctlGetSupported3DCapabilities(IntPtr device, byte[] caps);
         [DefaultDllImportSearchPaths(System32)] [DllImport(Dll, CallingConvention = C)] static extern int ctlGetSet3DFeature(IntPtr device, byte[] feature);
 
@@ -750,6 +757,95 @@ namespace XpsControl
                 int code = ctlSetLACEConfig(o, b);
                 return code == 0 ? "" : "Intel's driver refused the change (code " + code.ToString("X") + ").";
             })), "contrast control");
+        }
+
+        // ---- Contrast, mid-tones and color strength ----
+
+        const int BlockSize = 144, BlockType = 12, BlockData = 16, CurveCount = 28, CurveChannels = 32, CurveValues = 40, MatrixValues = 72, CurveBlock = 1, MatrixBlock = 3;
+
+        /// <summary>The steps the driver takes each pixel through. The last curve and the plain matrix are the ones to adjust.</summary>
+        static List<byte[]> ColorBlocks(IntPtr output)
+        {
+            var found = new List<byte[]>();
+            var ask = Pipe(0, IntPtr.Zero, 0);
+            if (ctlPixelTransformationGetConfig(output, ask) != 0) return found;
+            int n = BitConverter.ToInt32(ask, 256);
+            if (n < 1 || n > 64) return found;
+            Pinned(new byte[n * BlockSize], (all, at) =>
+            {
+                if (ctlPixelTransformationGetConfig(output, Pipe(0, at, n)) == 0) for (int i = 0; i < n; i++) found.Add(all.Skip(i * BlockSize).Take(BlockSize).ToArray());
+                return 0;
+            });
+            foreach (var b in found) Put(b, 0, BlockSize);
+            return found;
+        }
+
+        static byte[] Pipe(int query, IntPtr blocks, int count)
+        {
+            var b = new byte[272];
+            Put(b, 0, b.Length); Put(b, 8, query); Put(b, 16, 120); Put(b, 136, 120); Put(b, 256, count);
+            BitConverter.GetBytes(blocks.ToInt64()).CopyTo(b, 264);
+            return b;
+        }
+
+        /// <summary>Holds an array still while the driver has its address.</summary>
+        static int Pinned<T>(T[] array, Func<T[], IntPtr, int> use) where T : struct
+        {
+            var h = GCHandle.Alloc(array, GCHandleType.Pinned);
+            try { return use(array, h.AddrOfPinnedObject()); } finally { h.Free(); }
+        }
+
+        static int SendColor(IntPtr output, int operation, byte[] blocks)
+        {
+            return Pinned(blocks, (all, at) =>
+            {
+                var b = new byte[32];
+                Put(b, 0, b.Length); Put(b, 8, operation); Put(b, 16, all.Length / BlockSize); BitConverter.GetBytes(at.ToInt64()).CopyTo(b, 24);
+                return ctlPixelTransformationSetConfig(output, b);
+            });
+        }
+
+        static byte[] FindBlock(List<byte[]> blocks, int type)
+        {
+            return blocks.LastOrDefault(b => BitConverter.ToInt32(b, BlockType) == type && (type != CurveBlock ||
+                (BitConverter.ToInt32(b, CurveCount) == ColorTuning.Samples && BitConverter.ToInt32(b, CurveChannels) == 3)));
+        }
+
+        /// <summary>The curve in use now; null when the driver has no such control.</summary>
+        public static double[] ReadCurve()
+        {
+            return Each((device, output) =>
+            {
+                var blocks = ColorBlocks(output); var block = FindBlock(blocks, CurveBlock);
+                if (block == null || FindBlock(blocks, MatrixBlock) == null) return null;
+                var values = new double[ColorTuning.Samples * 3];
+                int code = Pinned(values, (v, at) =>
+                {
+                    BitConverter.GetBytes(at.ToInt64()).CopyTo(block, CurveValues);
+                    return Pinned(block, (b, where) => ctlPixelTransformationGetConfig(output, Pipe(1, where, 1)));
+                });
+                return code == 0 ? values.Take(ColorTuning.Samples).ToArray() : null;
+            });
+        }
+
+        public static void SetTuning(ColorTuning t)
+        {
+            const int Restore = 1, Change = 2;
+            Check(Each((device, output) =>
+            {
+                var blocks = ColorBlocks(output); byte[] curve = FindBlock(blocks, CurveBlock), matrix = FindBlock(blocks, MatrixBlock);
+                if (curve == null || matrix == null) return null;
+                int code = SendColor(output, Restore, blocks.SelectMany(b => b).ToArray()); // start from the normal picture
+                if (code == 0 && !t.Normal)
+                {
+                    var m = t.Matrix();
+                    for (int i = 0; i < 9; i++) BitConverter.GetBytes(m[i]).CopyTo(matrix, MatrixValues + i * 8);
+                    var one = t.Curve();
+                    if (t.Strength != 100) code = SendColor(output, Change, matrix);
+                    if (code == 0) code = Pinned(one.Concat(one).Concat(one).ToArray(), (v, at) => { BitConverter.GetBytes(at.ToInt64()).CopyTo(curve, CurveValues); return SendColor(output, Change, curve); });
+                }
+                return code == 0 ? "" : "Intel's driver refused the change (code " + code.ToString("X") + ").";
+            }), "color controls");
         }
 
         // ---- Games ----
@@ -1032,7 +1128,7 @@ namespace XpsControl
         // ---- CPU boost (Windows power plan setting) ----
 
         static readonly Guid Processor = new Guid("54533251-82be-4824-96c1-47b60b740d00"), BoostMode = new Guid("be337238-0d82-4146-a960-4f3749d470c7");
-        const string Saved = @"SOFTWARE\XpsControl", SavedServices = Saved + @"\DellServices";
+        const string Saved = @"SOFTWARE\XpsControl", StartupTasks = @"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\SystemAppData";
 
         [DllImport("powrprof.dll")] static extern uint PowerGetActiveScheme(IntPtr root, out IntPtr scheme);
         [DllImport("powrprof.dll")] static extern uint PowerSetActiveScheme(IntPtr root, ref Guid scheme);
@@ -1104,8 +1200,30 @@ namespace XpsControl
 
         public ColorState ReadColor() { return ScreenColor.Read(); }
 
+        const string Tuning = "Tuning";
+
+        public ColorTuning ReadTuning()
+        {
+            var curve = IntelScreen.ReadCurve();
+            if (curve == null) return null;
+            var color = ReadColor(); var saved = ColorTuning.Parse(GetOption(Tuning));
+            var t = saved.Fits(curve) ? saved : new ColorTuning(); // after a reset by the driver, the normal picture is shown
+            t.Usable = color == null || color.Mode == ScreenColor.Standard;
+            return t;
+        }
+
+        public void SetTuning(ColorTuning t)
+        {
+            var color = ReadColor();
+            if (!t.Normal && color != null && color.Mode != ScreenColor.Standard) throw new HardwareException("Choose Standard color first. The other color modes need the normal picture.");
+            IntelScreen.SetTuning(t);
+            SetOption(Tuning, t.Normal ? null : t.Save());
+            if (!t.Fits(IntelScreen.ReadCurve())) throw new HardwareException("Intel's driver kept its old picture settings.");
+        }
+
         public void SetColor(string mode)
         {
+            if (mode != ScreenColor.Standard) { var t = ReadTuning(); if (t != null && !t.Normal) SetTuning(new ColorTuning()); } // the sliders would spoil accurate color and HDR
             ScreenColor.Set(mode);
             System.Threading.Thread.Sleep(1000); // the screen blanks briefly while Windows switches
             var after = ScreenColor.Read();
@@ -1254,13 +1372,26 @@ namespace XpsControl
             for (int i = 0; EnumDisplaySettingsW(null, i, ref m); i++) // bit 2 of Flags is interlaced; 0 and 1 Hz mean "default"
                 if (m.Width == now.Width && m.Height == now.Height && m.Bits == now.Bits && (m.Flags & 2) == 0 && m.Hz > 1 && !s.Rates.Contains((int)m.Hz)) s.Rates.Add((int)m.Hz);
             using (var k = Registry.LocalMachine.OpenSubKey(Saved)) s.Auto = k != null && (k.GetValue("AutoRefresh") as int? ?? 0) == 1;
-            return s.Rates.Count < 2 ? null : s;
+            if (s.Rates.Count < 2) return null;
+            bool? dynamic = DynamicRefresh.Read();
+            s.CanBeDynamic = dynamic != null && s.Rates.Max() >= 120 && RefreshRules.Everyday(s.Rates) < s.Rates.Max();
+            s.Dynamic = dynamic == true;
+            return s;
         }
 
         public void SetRefresh(int hz)
         {
             using (var k = Registry.LocalMachine.CreateSubKey(Saved)) k.SetValue("AutoRefresh", hz == 0 ? 1 : 0);
-            if (hz == 0) ApplyAutoRefresh(); else SetRate(hz);
+            if (hz == 0) ApplyAutoRefresh();
+            else if (hz != RefreshState.Dynamically) SetRate(hz);
+            else
+            {
+                var s = ReadRefresh();
+                if (s == null || !s.CanBeDynamic) throw new HardwareException("This screen offers no dynamic refresh rate.");
+                if (s.Current != RefreshRules.Everyday(s.Rates)) SetRate(RefreshRules.Everyday(s.Rates));
+                DynamicRefresh.TurnOn();
+                if (DynamicRefresh.Read() != true) throw new HardwareException("Windows left the dynamic refresh rate off.");
+            }
         }
 
         public void ApplyAutoRefresh()
@@ -1268,7 +1399,7 @@ namespace XpsControl
             var s = ReadRefresh();
             if (s == null || !s.Auto) return;
             int want = RefreshRules.AutoRate(s.Rates, PluggedIn);
-            if (want != s.Current) SetRate(want);
+            if (want != s.Current || s.Dynamic) SetRate(want);
         }
 
         static void SetRate(int hz)
@@ -1280,7 +1411,7 @@ namespace XpsControl
             int e = ChangeDisplaySettingsExW(null, ref m, IntPtr.Zero, Test, IntPtr.Zero);
             if (e == 0) e = ChangeDisplaySettingsExW(null, ref m, IntPtr.Zero, Remember, IntPtr.Zero);
             if (e != 0) throw new HardwareException("Windows refused " + hz + " Hz (code " + e + ").");
-            if (CurrentMode().Hz != hz) throw new HardwareException("The screen kept its old refresh rate.");
+            if (CurrentMode().Hz != hz || DynamicRefresh.Read() == true) throw new HardwareException("The screen kept its old refresh rate.");
         }
 
         public ScreenSaving ReadScreenSaving() { return IntelScreen.Read(); }
@@ -1477,23 +1608,50 @@ namespace XpsControl
             return Readings.Health(Convert.ToDouble(design), Convert.ToDouble(full), cycles == null ? (int?)null : Convert.ToInt32(cycles));
         }
 
-        // ---- Dell's background software ----
+        // ---- Sound ----
 
-        /// <summary>Only these are ever touched. Drivers and hardware services from Dell are left alone.</summary>
-        static readonly string[] ServiceNames = { "DellTechHub", "DellClientManagementService", "SupportAssistAgent", "Dell SupportAssist Remediation" };
+        public SoundState ReadSound() { return Sound.Read(); }
+        public void SetVolume(bool microphone, int percent) { Sound.SetLevel(microphone, percent); }
+        public void SetMute(bool microphone, bool mute) { Sound.SetMute(microphone, mute); }
 
-        static List<ManagementObject> DellServices()
+        // ---- Background software ----
+
+        static List<ManagementObject> Services(SoftwareGroup g)
         {
-            return Query(@"root\cimv2", "SELECT * FROM Win32_Service WHERE " + string.Join(" OR ", ServiceNames.Select(n => "Name='" + n + "'")));
+            return Query(@"root\cimv2", "SELECT * FROM Win32_Service WHERE " + string.Join(" OR ", g.Services.Select(n => "Name='" + n + "'")));
         }
 
-        public DellSoftware ReadDellSoftware()
+        static List<ManagementObject> Programs(SoftwareGroup g)
         {
-            var services = DellServices();
+            return Query(@"root\cimv2", "SELECT ProcessId, ExecutablePath, WorkingSetSize FROM Win32_Process").Where(p => g.Owns(p["ExecutablePath"] as string)).ToList();
+        }
+
+        /// <summary>Windows' own list of store apps that start at sign-in, limited to this group. State 2 is on, 1 is turned off by the owner.</summary>
+        static List<string> Startups(SoftwareGroup g)
+        {
+            var found = new List<string>();
+            if (g.Packages.Length == 0 || !Owner.IsHere()) return found;
+            using (var root = Registry.CurrentUser.OpenSubKey(StartupTasks))
+                foreach (string package in root == null ? new string[0] : root.GetSubKeyNames().Where(n => g.Packages.Any(p => n.StartsWith(p, StringComparison.OrdinalIgnoreCase))))
+                    using (var k = root.OpenSubKey(package))
+                        foreach (string task in k.GetSubKeyNames())
+                            using (var t = k.OpenSubKey(task)) if (t.GetValue("State") is int) found.Add(package + @"\" + task);
+            return found;
+        }
+
+        static void SetStartup(string task, int from, int to)
+        {
+            using (var k = Registry.CurrentUser.OpenSubKey(StartupTasks + @"\" + task, true))
+                if (k != null && k.GetValue("State") as int? == from) k.SetValue("State", to, RegistryValueKind.DWord);
+        }
+
+        public SoftwareState ReadSoftware(SoftwareGroup g)
+        {
+            var services = Services(g);
             if (services.Count == 0) return null;
-            var programs = Query(@"root\cimv2", "SELECT WorkingSetSize FROM Win32_Process WHERE Name LIKE 'Dell%' OR Name LIKE 'SupportAssist%'");
-            using (var k = Registry.LocalMachine.OpenSubKey(SavedServices))
-                return new DellSoftware
+            var programs = Programs(g);
+            using (var k = Registry.LocalMachine.OpenSubKey(Saved + @"\" + g.Saved))
+                return new SoftwareState
                 {
                     Services = services.Count, Running = services.Count(x => (string)x["State"] == "Running"), Programs = programs.Count,
                     Megabytes = programs.Sum(x => Convert.ToInt64(x["WorkingSetSize"])) / 1048576, Paused = k != null && k.ValueCount > 0
@@ -1509,30 +1667,51 @@ namespace XpsControl
             }
         }
 
-        public void PauseDellSoftware()
+        const string StartupMark = "Startup ";
+
+        public void PauseSoftware(SoftwareGroup g)
         {
             var problems = new List<string>();
-            var services = DellServices();
+            var services = Services(g);
             // Save every setting before changing the first one.
-            using (var k = Registry.LocalMachine.CreateSubKey(SavedServices))
+            using (var k = Registry.LocalMachine.CreateSubKey(Saved + @"\" + g.Saved))
+            {
                 foreach (var x in services)
                     if (k.GetValue((string)x["Name"]) == null) k.SetValue((string)x["Name"], SavedService.Write((string)x["StartMode"], (string)x["State"]));
+                foreach (string task in Startups(g))
+                    using (var t = Registry.CurrentUser.OpenSubKey(StartupTasks + @"\" + task)) if (t.GetValue("State") as int? == 2) k.SetValue(StartupMark + task, "2");
+            }
+            foreach (string task in Startups(g)) SetStartup(task, 2, 1);
             // Disable them all first, so that none starts another again.
-            foreach (var x in services) { uint c = Call(x, "ChangeStartMode", "Disabled"); if (c != 0) problems.Add(x["Name"] + " (code " + c + ")"); }
+            // Windows refuses this (code 2) for the service of a store app, which can only be stopped until the next restart.
+            foreach (var x in services) { uint c = Call(x, "ChangeStartMode", "Disabled"); if (c != 0 && !(c == 2 && g.Packages.Length > 0)) problems.Add(x["Name"] + " (code " + c + ")"); }
             foreach (var x in services.Where(x => (string)x["State"] == "Running")) { uint c = Call(x, "StopService"); if (c != 0 && c != 5) problems.Add(x["Name"] + " would not stop (code " + c + ")"); }
-            for (int i = 0; i < 20 && DellServices().Any(x => (string)x["State"] != "Stopped"); i++) System.Threading.Thread.Sleep(1000);
-            problems.AddRange(DellServices().Where(x => (string)x["State"] != "Stopped").Select(x => x["Name"] + " is still running"));
-            if (problems.Count > 0) throw new HardwareException("Not everything paused: " + string.Join("; ", problems.Distinct()) + ". Restore puts everything back.");
+            for (int i = 0; i < 20 && Services(g).Any(x => (string)x["State"] != "Stopped"); i++) System.Threading.Thread.Sleep(1000);
+            problems.AddRange(Services(g).Where(x => (string)x["State"] != "Stopped").Select(x => x["Name"] + " is still running"));
+            // The services leave their helper programs behind. Without a service they do nothing but hold memory.
+            if (problems.Count == 0)
+                for (int i = 0; i < 5; i++)
+                {
+                    var left = Programs(g);
+                    if (left.Count == 0) break;
+                    foreach (var x in left)
+                        try { using (var p = System.Diagnostics.Process.GetProcessById(Convert.ToInt32(x["ProcessId"]))) if (g.Owns(p.MainModule.FileName)) p.Kill(); }
+                        catch (Exception) { } // already gone, or counted below
+                    System.Threading.Thread.Sleep(600);
+                    if (i == 4 && Programs(g).Count > 0) problems.Add(Programs(g).Count + " programs would not close; a restart ends them");
+                }
+            if (problems.Count > 0) throw new HardwareException("Not everything paused: " + string.Join("; ", problems.Distinct()) + ". Running puts everything back.");
         }
 
-        public void RestoreDellSoftware()
+        public void RestoreSoftware(SoftwareGroup g)
         {
             var problems = new List<string>();
-            using (var k = Registry.LocalMachine.CreateSubKey(SavedServices))
+            using (var k = Registry.LocalMachine.CreateSubKey(Saved + @"\" + g.Saved))
             {
-                var services = DellServices().Where(x => SavedService.Read(k.GetValue((string)x["Name"]) as string) != null).ToList();
-                foreach (var x in services) { uint c = Call(x, "ChangeStartMode", SavedService.Read((string)k.GetValue((string)x["Name"])).Item1); if (c != 0) problems.Add(x["Name"] + " (code " + c + ")"); }
+                var services = Services(g).Where(x => SavedService.Read(k.GetValue((string)x["Name"]) as string) != null).ToList();
+                foreach (var x in services.Where(x => SavedService.Write((string)x["StartMode"], "") != SavedService.Write(((string)k.GetValue((string)x["Name"])).Split('|')[0], ""))) { uint c = Call(x, "ChangeStartMode", SavedService.Read((string)k.GetValue((string)x["Name"])).Item1); if (c != 0) problems.Add(x["Name"] + " (code " + c + ")"); }
                 if (problems.Count > 0) throw new HardwareException("Not everything was restored: " + string.Join("; ", problems) + ". Try again.");
+                foreach (string task in Startups(g).Where(t => k.GetValue(StartupMark + t) != null)) SetStartup(task, 1, 2);
                 foreach (var x in services)
                 {
                     uint c = SavedService.Read((string)k.GetValue((string)x["Name"])).Item2 ? Call(x, "StartService") : 0;
@@ -1593,7 +1772,11 @@ namespace XpsControl
             });
             // The values are what each setting would be compared with, not what is set now.
             Try("All usable tokens, id@location=value", () => Tokens.List(Tokens.Parse(Get(QueryIfPresent(Wmi, "SELECT * FROM MSSmBios_RawSMBiosTables").FirstOrDefault(), "SMBiosData") as byte[])));
-            Try("Screen refresh rate", () => { var s = ReadRefresh(); return s == null ? "one rate only" : s.Current + " Hz of " + string.Join(", ", s.Rates.OrderBy(r => r)) + (s.Auto ? ", auto" : ""); });
+            Try("Screen refresh rate", () => { var s = ReadRefresh(); return s == null ? "one rate only" : s.Current + " Hz of " + string.Join(", ", s.Rates.OrderBy(r => r)) + (s.Auto ? ", auto" : "") + (s.Dynamic ? ", dynamic" : s.CanBeDynamic ? ", can be dynamic" : ""); });
+            Try("Picture settings (Intel)", () => { var p = ReadTuning(); return p == null ? "not present" : "strength " + p.Strength + ", contrast " + p.Contrast + ", mid-tones " + p.Midtones + (p.Usable ? "" : ", not in this color mode"); });
+            Try("Sound", () => { var a = ReadSound(); return a == null ? "no device" : "speakers " + Number(a.Speakers) + (a.SpeakersMuted ? " muted" : "") + ", microphone " + Number(a.Microphone) + (a.MicrophoneMuted ? " muted" : ""); });
+            foreach (var g in SoftwareGroup.All)
+                Try(g.Title, () => { var a = ReadSoftware(g); return a == null ? "not installed" : a.Programs + " programs, " + a.Megabytes + " MB, " + a.Running + " of " + a.Services + " services running" + (a.Paused ? ", paused" : ""); });
             Try("Intel screen power saving on battery", () => { var s = ReadScreenSaving(); return s == null ? "not present" : "level " + s.Level + " of " + s.Max; });
             Try("Automatic brightness", () => { var v = ReadAutoBrightness(); return v == null ? "no light sensor" : v.Value ? "on" : "off"; });
             Try("Color", () => { var s = ReadColor(); return s == null ? "no choice" : s.Mode + " of " + string.Join(", ", s.Modes) + (s.Limited ? ", limited by Windows now" : ""); });
@@ -1713,7 +1896,7 @@ namespace XpsControl
         public void SetChargeLimit(int stop) { Wait(); charge.Mode = "Custom"; charge.Stop = stop; charge.Start = ChargeRules.StartFor(stop); }
         public Guid ReadPowerMode() { return power; }
         public void SetPowerMode(Guid m) { Wait(); power = m; }
-        bool boost = true, paused;
+        bool boost = true;
         public bool? ReadBoost() { return boost; }
         public void SetBoost(bool on) { Wait(); boost = on; }
         int step, brightness = 46;
@@ -1726,13 +1909,21 @@ namespace XpsControl
         public int? ReadBrightness() { return brightness; }
         public void SetBrightness(int percent) { Wait(); brightness = percent; }
         public string ReadBatteryHealth() { return Readings.Health(52000, 50400, 31); }
-        public DellSoftware ReadDellSoftware() { return new DellSoftware { Services = 4, Running = paused ? 0 : 4, Programs = paused ? 3 : 17, Megabytes = paused ? 402 : 2251, Paused = paused }; }
-        public void PauseDellSoftware() { Wait(); paused = true; }
-        public void RestoreDellSoftware() { Wait(); paused = false; }
+        readonly HashSet<SoftwareGroup> asleep = new HashSet<SoftwareGroup>();
+        public SoftwareState ReadSoftware(SoftwareGroup g) { bool p = asleep.Contains(g), dell = g == SoftwareGroup.Dell; return new SoftwareState { Services = dell ? 4 : 1, Running = p ? 0 : dell ? 4 : 1, Programs = p ? 0 : dell ? 17 : 4, Megabytes = p ? 0 : dell ? 1145 : 270, Paused = p }; }
+        public void PauseSoftware(SoftwareGroup g) { Wait(); asleep.Add(g); }
+        public void RestoreSoftware(SoftwareGroup g) { Wait(); asleep.Remove(g); }
+        ColorTuning tuning = new ColorTuning();
+        readonly SoundState sound = new SoundState { Speakers = 60, Microphone = 91 };
+        public ColorTuning ReadTuning() { var t = ColorTuning.Parse(tuning.Save()); t.Usable = color == ScreenColor.Standard; return t; }
+        public void SetTuning(ColorTuning t) { Wait(); tuning = t; }
+        public SoundState ReadSound() { return sound; }
+        public void SetVolume(bool microphone, int percent) { Wait(); if (microphone) sound.Microphone = percent; else sound.Speakers = percent; }
+        public void SetMute(bool microphone, bool mute) { Wait(); if (microphone) sound.MicrophoneMuted = mute; else sound.SpeakersMuted = mute; }
         readonly RefreshState screen = new RefreshState { Current = 60, Rates = new List<int> { 30, 48, 60, 75, 100, 120 } };
         int saving = 3;
-        public RefreshState ReadRefresh() { return new RefreshState { Current = screen.Current, Auto = screen.Auto, Rates = screen.Rates }; }
-        public void SetRefresh(int hz) { Wait(); screen.Auto = hz == 0; if (hz == 0) ApplyAutoRefresh(); else screen.Current = hz; }
+        public RefreshState ReadRefresh() { return new RefreshState { Current = screen.Current, Auto = screen.Auto, Dynamic = screen.Dynamic, CanBeDynamic = true, Rates = screen.Rates }; }
+        public void SetRefresh(int hz) { Wait(); screen.Auto = hz == 0; screen.Dynamic = hz == RefreshState.Dynamically; if (hz == 0) ApplyAutoRefresh(); else screen.Current = screen.Dynamic ? 60 : hz; }
         public void ApplyAutoRefresh() { if (screen.Auto) screen.Current = RefreshRules.AutoRate(screen.Rates, PluggedIn); }
         bool autoBrightness = true, autostart; string color = ScreenColor.Standard, band = "0";
         readonly Dictionary<string, string> options = new Dictionary<string, string>();
@@ -1740,7 +1931,7 @@ namespace XpsControl
         public bool? ReadAutoBrightness() { return autoBrightness; }
         public void SetAutoBrightness(bool on) { Wait(); autoBrightness = on; }
         public ColorState ReadColor() { return new ColorState { Mode = color, Limited = true, Modes = new List<string> { ScreenColor.Standard, ScreenColor.Accurate, ScreenColor.Hdr } }; }
-        public void SetColor(string mode) { Wait(); color = mode; }
+        public void SetColor(string mode) { Wait(); color = mode; if (mode != ScreenColor.Standard) tuning = new ColorTuning(); }
         public WifiState ReadWifi() { return new WifiState { Down = band == "0" ? 244 : 1201, Up = band == "0" ? 122 : 1081, Band = band, Bands = WifiBands.Choices(new[] { "1. No Preference", "3. Prefer 5GHz band", "5. Prefer 5GHz + 6GHz band" }, new[] { "0", "2", "4" }) }; }
         public void SetWifiBand(string value) { Wait(); band = value; }
         public bool ReadAutostart() { return autostart; }

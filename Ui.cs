@@ -207,12 +207,12 @@ namespace XpsControl
         }
     }
 
-    enum Page { Home, Modes, Display, Power, Laptop, System }
+    enum Page { Home, Modes, Display, Power, Sound, Laptop, System }
 
     /// <summary>Everything the Display page shows, read together because one change can move several of them.</summary>
     class DisplayState
     {
-        public ColorState Color; public ScreenSaving Saving; public RefreshState Screen; public int? Brightness; public bool? Auto, Contrast; public GameState Games;
+        public ColorState Color; public ScreenSaving Saving; public RefreshState Screen; public int? Brightness; public bool? Auto, Contrast; public GameState Games; public ColorTuning Tuning;
         public readonly List<string> Problems = new List<string>();
 
         public static DisplayState Read(IHardware hw)
@@ -225,6 +225,7 @@ namespace XpsControl
             Try("Brightness", () => d.Brightness = hw.ReadBrightness());
             Try("Automatic brightness", () => d.Auto = hw.ReadAutoBrightness());
             Try("Contrast", () => d.Contrast = hw.ReadContrast());
+            Try("Picture", () => d.Tuning = hw.ReadTuning());
             Try("Games", () => d.Games = hw.ReadGames());
             return d;
         }
@@ -235,7 +236,8 @@ namespace XpsControl
         readonly IHardware hw;
         readonly Theme theme = Theme.FromWindows();
         readonly float scale;
-        readonly FlowLayoutPanel body;
+        readonly FlowLayoutPanel body, column;
+        readonly Panel view; // the part that scrolls when a page is taller than the screen; the page buttons stay put
         readonly Dictionary<Page, FlowLayoutPanel> pages = new Dictionary<Page, FlowLayoutPanel>();
         readonly ChoiceRow<Page> tabs;
         readonly Label status, header;
@@ -266,15 +268,20 @@ namespace XpsControl
             Controls.Add(body);
             into = body;
             header = AddLabel(hw.Model, theme.Muted);
+            view = new Panel { AutoScroll = true, Margin = Padding.Empty };
+            view.HandleCreated += (s, e) => { if (theme == Theme.Dark) SetWindowTheme(view.Handle, "DarkMode_Explorer", null); }; // a dark scroll bar
+            column = Column(Padding.Empty);
+            view.Controls.Add(column);
+            body.Controls.Add(view);
             foreach (Page p in Enum.GetValues(typeof(Page)))
             {
                 pages[p] = Column(Padding.Empty);
                 pages[p].Visible = p == Page.Home;
-                body.Controls.Add(pages[p]);
+                column.Controls.Add(pages[p]);
             }
             status = AddLabel("Reading the laptop…", theme.Muted, 10);
             // At the bottom, so that they stay put: the window grows upwards from the taskbar.
-            tabs = AddRow(new[] { Choice(Page.Home, "Home"), Choice(Page.Modes, "Modes"), Choice(Page.Display, "Display"), Choice(Page.Power, "Power"), Choice(Page.Laptop, "Laptop"), Choice(Page.System, "System") }, ShowPage);
+            tabs = AddRow(new[] { Choice(Page.Home, "Home"), Choice(Page.Modes, "Modes"), Choice(Page.Display, "Display"), Choice(Page.Power, "Power"), Choice(Page.Sound, "Sound"), Choice(Page.Laptop, "Laptop"), Choice(Page.System, "System") }, ShowPage);
             tabs.Panel.Margin = new Padding(0, S(6), 0, 0);
             tabs.Select(Page.Home);
 
@@ -311,6 +318,7 @@ namespace XpsControl
             base.SetVisibleCore(value);
         }
 
+        [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)] static extern int SetWindowTheme(IntPtr window, string name, string parts);
         [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
 
         protected override void OnHandleCreated(EventArgs e)
@@ -326,6 +334,7 @@ namespace XpsControl
             body.SuspendLayout();
             foreach (var p in pages) p.Value.Visible = p.Key == next;
             body.ResumeLayout();
+            view.AutoScrollPosition = Point.Empty;
             tabs.Select(next);
             Fit();
             if (!started) return;
@@ -334,6 +343,8 @@ namespace XpsControl
                 if (next == Page.Home) await Poll();
                 if (next == Page.Display) await RefreshDisplay(); // the brightness keys may have been used
                 if (next == Page.Power) await RefreshPower();
+                if (next == Page.Sound) await RefreshSound(); // the volume keys may have been used
+                if (next == Page.System) await RefreshSoftware();
                 if (next == Page.Laptop) { await RefreshLaptop(); await UpdateWifi(); }
             }
             catch (Exception e) { Say(e.Message, true); }
@@ -422,10 +433,11 @@ namespace XpsControl
             await Section("Thermal mode", Page.Modes, BuildThermal);
             await Section("Display", Page.Display, async () => problems.AddRange(await BuildDisplay()));
             await Section("Power", Page.Power, BuildPower);
+            await Section("Sound", Page.Sound, BuildSound);
             await Section("Presence", Page.Laptop, BuildPresence);
             await Section("Touchpad", Page.Laptop, BuildTouchpad);
             await Section("Wi-Fi", Page.Laptop, BuildWifi);
-            await Section("Dell software", Page.System, BuildDellSoftware);
+            await Section("Background software", Page.System, BuildSoftware);
             await Section("Windows suggestions", Page.System, BuildSuggestions);
             await Section("This app", Page.System, BuildApp);
             into = pages[Page.System];
@@ -509,8 +521,11 @@ namespace XpsControl
             {
                 Heading("Screen refresh rate");
                 var rates = RefreshRules.Choices(now.Screen).Select(r => Choice(r, r + " Hz"));
-                rateRow = AddRow(new[] { Choice(0, "Auto") }.Concat(rates), hz => Apply(hz == 0 ? "Auto refresh rate" : hz + " Hz", () => hw.SetRefresh(hz), RefreshModes));
-                Note("Auto: " + now.Screen.Rates.Max() + " Hz plugged in, " + RefreshRules.Everyday(now.Screen.Rates) + " Hz on battery.");
+                var first = new List<KeyValuePair<int, string>> { Choice(0, "Auto") };
+                if (now.Screen.CanBeDynamic) first.Add(Choice(RefreshState.Dynamically, "Dynamic"));
+                rateRow = AddRow(first.Concat(rates), hz => Apply(hz == 0 ? "Auto refresh rate" : hz < 0 ? "Dynamic refresh rate" : hz + " Hz", () => hw.SetRefresh(hz), RefreshModes));
+                Note("Auto: " + now.Screen.Rates.Max() + " Hz plugged in, " + RefreshRules.Everyday(now.Screen.Rates) + " Hz on battery." +
+                    (now.Screen.CanBeDynamic ? " Dynamic: " + RefreshRules.Everyday(now.Screen.Rates) + " Hz, faster while you scroll or draw." : ""));
             }
             var menu = tray.ContextMenuStrip.Items;
             menu.Insert(1, new ToolStripSeparator());
@@ -560,7 +575,7 @@ namespace XpsControl
             modeRow.Select(mode == null ? "" : mode.Name, mode != null);
             int? hz = mode == null ? null : mode.RateFor(now.Screen);
             modeNote.Text = mode == null ? "Your own mix of settings. Pick a mode to replace it." : mode.Note + (hz == null ? "." : ", " + hz + " Hz.");
-            if (rateRow != null && now.Screen != null) rateRow.Select(now.Screen.Auto ? 0 : now.Screen.Current);
+            if (rateRow != null && now.Screen != null) rateRow.Select(now.Screen.Auto ? 0 : now.Screen.Dynamic ? RefreshState.Dynamically : now.Screen.Current);
             foreach (var item in modeItems) item.Checked = mode != null && (string)item.Tag == mode.Name;
             tray.Text = "XPS Control" + (mode == null ? "" : ": " + mode.Name);
             ShowEditor();
@@ -733,6 +748,8 @@ namespace XpsControl
         ChoiceRow<int> savingRow;
         ChoiceRow<bool> autoRow, contrastRow, latencyRow;
         ChoiceRow<int> limitRow;
+        SliderLine strengthLine, contrastLine, midtoneLine;
+        ChoiceRow<bool> tuningReset;
         Label lookNote, colorNote, brightnessText;
         TrackBar brightness;
 
@@ -762,6 +779,15 @@ namespace XpsControl
                 colorRow = AddRow(now.Color.Modes.Select(m => Choice(m, m)), m => Apply(m + " color", () => hw.SetColor(m), RefreshDisplay));
                 colorNote = Note("");
             }
+            if (now.Tuning != null)
+            {
+                Heading("Picture (Intel)");
+                strengthLine = AddSliderLine("Color strength", ColorTuning.Min, ColorTuning.Max, v => Tune(t => t.Strength = v));
+                contrastLine = AddSliderLine("Contrast", ColorTuning.Min, ColorTuning.Max, v => Tune(t => t.Contrast = v));
+                midtoneLine = AddSliderLine("Mid-tones", ColorTuning.Min, ColorTuning.Max, v => Tune(t => t.Midtones = v));
+                tuningReset = AddRow(new[] { Choice(true, "Back to the normal picture") }, v => Apply("The normal picture", () => hw.SetTuning(new ColorTuning()), RefreshDisplay));
+                Note("Works in Standard color. Judge color strength by eye: the driver cannot report it back.");
+            }
             if (now.Saving != null)
             {
                 Heading("Screen power saving on battery (Intel)");
@@ -782,6 +808,12 @@ namespace XpsControl
             AddRow(new[] { Choice("ms-settings:nightlight", "Night light"), Choice("colorcpl.exe", "Color profiles"), Choice("ms-settings:display", "All settings") }, OpenWindows);
             ShowDisplay(now);
             return now.Problems;
+        }
+
+        /// <summary>Changes one of the picture sliders and keeps the other two.</summary>
+        void Tune(Action<ColorTuning> change)
+        {
+            Apply("Changing the picture", () => { var t = hw.ReadTuning(); if (t == null) throw new HardwareException("Intel's picture settings are not available now."); change(t); hw.SetTuning(t); }, RefreshDisplay, "Picture changed.");
         }
 
         async Task RefreshDisplay()
@@ -806,6 +838,13 @@ namespace XpsControl
                 colorNote.Text = "Accurate shows colors as intended in every app. HDR is for HDR video and games.";
             }
             if (savingRow != null) savingRow.Select(now.Saving == null ? 0 : now.Saving.Level, now.Saving != null);
+            if (strengthLine != null)
+            {
+                bool usable = now.Tuning != null && now.Tuning.Usable;
+                var tune = now.Tuning ?? new ColorTuning();
+                strengthLine.Show(tune.Strength, usable); contrastLine.Show(tune.Contrast, usable); midtoneLine.Show(tune.Midtones, usable);
+                tuningReset.Select(true, false); tuningReset.Panel.Enabled = usable;
+            }
             if (contrastRow != null) contrastRow.Select(now.Contrast == true, now.Contrast != null);
             if (limitRow != null) limitRow.Select(now.Games == null ? 0 : now.Games.Limit, now.Games != null);
             if (latencyRow != null) latencyRow.Select(now.Games != null && now.Games.LowLatency == true, now.Games != null);
@@ -855,6 +894,41 @@ namespace XpsControl
             }
             Fit();
         }
+
+        // ---- Sound page ----
+
+        SliderLine speakerLine, microphoneLine;
+        ChoiceRow<bool> speakerMute, microphoneMute;
+
+        async Task BuildSound()
+        {
+            var now = await Run(hw.ReadSound);
+            if (now == null) Note("Windows found no sound device.");
+            if (now != null && now.Speakers != null)
+            {
+                Heading("Speakers or headphones");
+                speakerLine = AddSliderLine("Volume", 0, 100, v => Apply("Volume " + v + "%", () => hw.SetVolume(false, v), RefreshSound));
+                speakerMute = AddToggle("Mute", on => hw.SetMute(false, on), RefreshSound);
+            }
+            if (now != null && now.Microphone != null)
+            {
+                Heading("Microphone");
+                microphoneLine = AddSliderLine("Level", 0, 100, v => Apply("Microphone " + v + "%", () => hw.SetVolume(true, v), RefreshSound));
+                microphoneMute = AddToggle("Mute the microphone", on => hw.SetMute(true, on), RefreshSound);
+            }
+            Heading("More in Windows");
+            AddRow(new[] { Choice("ms-settings:sound", "Sound"), Choice("ms-settings:apps-volume", "Volume per app"), Choice("ms-settings:camera", "Camera effects") }, OpenWindows);
+            Note("Windows keeps the switches for bass, noise removal and camera effects to itself, so these buttons open its own pages.");
+            ShowSound(now);
+        }
+
+        void ShowSound(SoundState now)
+        {
+            if (speakerLine != null) { speakerLine.Show(now == null ? 0 : now.Speakers ?? 0, now != null && now.Speakers != null); speakerMute.Select(now != null && now.SpeakersMuted, now != null); }
+            if (microphoneLine != null) { microphoneLine.Show(now == null ? 0 : now.Microphone ?? 0, now != null && now.Microphone != null); microphoneMute.Select(now != null && now.MicrophoneMuted, now != null); }
+        }
+
+        async Task RefreshSound() { ShowSound(await Run(hw.ReadSound)); }
 
         // ---- Laptop page ----
 
@@ -943,27 +1017,39 @@ namespace XpsControl
             Note("In Start, Settings, File Explorer and notifications. Some of it changes at the next sign-in.");
         }
 
-        async Task BuildDellSoftware()
+        readonly Dictionary<SoftwareGroup, Action<SoftwareState>> softwareRows = new Dictionary<SoftwareGroup, Action<SoftwareState>>();
+
+        async Task BuildSoftware()
         {
-            var now = await Run(hw.ReadDellSoftware);
-            if (now == null) return;
-            Heading("Dell's background software");
-            var caption = AddLabel("", theme.Muted);
-            ChoiceRow<bool> row = null;
-            Action<DellSoftware> show = d =>
+            foreach (var each in SoftwareGroup.All)
             {
-                string size = d.Megabytes >= 1000 ? (d.Megabytes / 1000.0).ToString("0.0") + " GB" : d.Megabytes + " MB";
-                caption.Text = d.Programs + " programs, about " + size + " of memory" + (d.Paused && d.Programs > 0 ? ", still running until you restart" : "");
-                row.Select(d.Paused);
-            };
-            row = AddRow(new[] { Choice(false, "Running"), Choice(true, "Paused") }, pause =>
-            {
-                if (pause && MessageBox.Show(this, "Pause Dell's update and support services?\n\nUntil you choose Running again, you will not get driver and BIOS updates from Dell, or SupportAssist, and Dell Optimizer may stop looking after charging. Do not pause while Dell is installing an update.",
-                    "XPS Control", MessageBoxButtons.OKCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.OK) return;
-                Apply(pause ? "Pausing Dell's software" : "Restoring Dell's software", pause ? (Action)hw.PauseDellSoftware : hw.RestoreDellSoftware,
-                    async () => show(await Run(hw.ReadDellSoftware)), pause ? "Dell's software is paused." : "Dell's software is running again.");
-            });
-            show(now);
+                var g = each;
+                var now = await Run(() => hw.ReadSoftware(g));
+                if (now == null) continue;
+                Heading(g.Title);
+                var caption = AddLabel("", theme.Muted);
+                ChoiceRow<bool> row = null;
+                softwareRows[g] = d =>
+                {
+                    if (d == null) { caption.Text = "Not installed."; return; }
+                    string size = d.Megabytes >= 1000 ? (d.Megabytes / 1000.0).ToString("0.0") + " GB" : d.Megabytes + " MB";
+                    caption.Text = d.Programs == 0 ? "Not running, so it uses no memory." : d.Programs + (d.Programs == 1 ? " program" : " programs") + ", about " + size + " of memory" + (d.Paused ? ". Click Paused again to end them." : ".");
+                    row.Select(d.Paused);
+                };
+                row = AddRow(new[] { Choice(false, "Running"), Choice(true, "Paused") }, pause =>
+                {
+                    if (pause && MessageBox.Show(this, g.Warning, "XPS Control", MessageBoxButtons.OKCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.OK) return;
+                    Apply(pause ? "Pausing " + g.Name : "Restoring " + g.Name, () => { if (pause) hw.PauseSoftware(g); else hw.RestoreSoftware(g); }, RefreshSoftware,
+                        pause ? "Paused: " + g.Name + "." : g.Name + " can run again. Some of it starts at the next sign-in.");
+                });
+                softwareRows[g](now);
+            }
+        }
+
+        async Task RefreshSoftware()
+        {
+            foreach (var row in softwareRows) { var g = row.Key; row.Value(await Run(() => hw.ReadSoftware(g))); }
+            Fit();
         }
 
         [DllImport("user32.dll")] static extern bool RegisterHotKey(IntPtr window, int id, uint modifiers, uint key);
@@ -1031,28 +1117,61 @@ namespace XpsControl
         /// <summary>Previews while moving; applies once the mouse is released or the keys have been still for a moment.</summary>
         TrackBar AddSlider(string name, int min, int max, Action<int> preview, Action<int> apply, int wait = 700)
         {
+            var t = MakeSlider(name, min, max, preview, apply, wait);
+            into.Controls.Add(t);
+            return t;
+        }
+
+        TrackBar MakeSlider(string name, int min, int max, Action<int> preview, Action<int> apply, int wait)
+        {
             var t = new TrackBar { AccessibleName = name, Minimum = min, Maximum = max, LargeChange = 5, SmallChange = 1, TickStyle = TickStyle.None, AutoSize = false, Width = RowWidth, Height = S(28), Margin = Padding.Empty, BackColor = theme.Back };
             var settle = new System.Windows.Forms.Timer { Interval = wait };
             // Scroll can also fire when the program moves the slider, so it only updates the caption.
-            // A change needs real input: a released mouse button, a slider key or the wheel.
+            // A change needs real input: a released mouse button or a slider key. The wheel scrolls the page instead.
             Action settleSoon = () => { settle.Stop(); settle.Start(); };
             var keys = new[] { Keys.Left, Keys.Right, Keys.Up, Keys.Down, Keys.PageUp, Keys.PageDown, Keys.Home, Keys.End };
             t.Scroll += (s, e) => preview(t.Value);
             t.MouseUp += (s, e) => { if (e.Button == MouseButtons.Left) settleSoon(); };
             t.KeyUp += (s, e) => { if (keys.Contains(e.KeyCode)) settleSoon(); };
-            t.MouseWheel += (s, e) => settleSoon();
+            t.MouseWheel += (s, e) =>
+            {
+                ((HandledMouseEventArgs)e).Handled = true;
+                view.AutoScrollPosition = new Point(0, Math.Max(0, -view.AutoScrollPosition.Y - e.Delta));
+            };
             settle.Tick += (s, e) => { if (Control.MouseButtons != MouseButtons.None) return; settle.Stop(); preview(t.Value); apply(t.Value); };
-            into.Controls.Add(t);
             return t;
+        }
+
+        /// <summary>A caption with its percentage on the left and a slider on the right.</summary>
+        class SliderLine
+        {
+            public string Name; public Label Caption; public TrackBar Bar;
+            public void Preview(int v) { Caption.Text = Name + " " + v + "%"; }
+            public void Show(int v, bool usable = true) { Bar.Value = Math.Max(Bar.Minimum, Math.Min(Bar.Maximum, v)); Preview(v); Bar.Enabled = usable; }
+        }
+
+        SliderLine AddSliderLine(string name, int min, int max, Action<int> apply)
+        {
+            var line = new SliderLine { Name = name, Caption = new Label { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft, Margin = Padding.Empty, UseMnemonic = false } };
+            line.Bar = MakeSlider(name, min, max, line.Preview, apply, 300);
+            line.Bar.Dock = DockStyle.Fill;
+            var row = new TableLayoutPanel { ColumnCount = 2, RowCount = 1, Width = RowWidth + S(4), Height = S(28), Margin = new Padding(0, S(2), 0, S(2)) };
+            row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 38)); row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 62));
+            row.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            row.Controls.Add(line.Caption); row.Controls.Add(line.Bar);
+            into.Controls.Add(row);
+            return line;
         }
 
         void Fit()
         {
             var a = Screen.PrimaryScreen.WorkingArea;
-            var want = body.PreferredSize;
-            int room = a.Height - S(60); // title bar and margins; a taller window scrolls
-            AutoScroll = want.Height > room;
-            ClientSize = new Size(want.Width + (AutoScroll ? SystemInformation.VerticalScrollBarWidth : 0), Math.Min(want.Height, room));
+            var want = column.PreferredSize;
+            int around = body.PreferredSize.Height - view.Height, room = a.Height - S(60) - around; // title bar and margins
+            bool tall = want.Height > room;
+            var size = new Size(RowWidth + S(4) + (tall ? SystemInformation.VerticalScrollBarWidth : 0), Math.Min(want.Height, room));
+            if (view.Size != size) view.Size = size;
+            ClientSize = body.PreferredSize;
             Location = new Point(a.Right - Width - S(10), a.Bottom - Height - S(10));
         }
 

@@ -116,6 +116,21 @@ namespace XpsControl
             Check("suggestions round trip", Suggestions.Parse(Suggestions.Write(kept)).SequenceEqual(kept) && Suggestions.Shown(kept) && Suggestions.Shown(new int?[] { 0, null }) && !Suggestions.Shown(new int?[] { 0, 0 }));
             Check("damaged suggestions ignored", Suggestions.Parse(null) == null && Suggestions.Parse("1|0") == null && Suggestions.Parse(string.Join("|", Enumerable.Repeat("x", Suggestions.Count))) == null);
             Check("frame limits", string.Join(" ", new GameState { Min = 30, Max = 300, Limit = 75 }.Limits()) == "0 30 60 75 90 120" && string.Join(" ", new GameState { Min = 40, Max = 100 }.Limits()) == "0 60 90");
+            var smooth = new RefreshState { Current = 60, Dynamic = true, Rates = panel.Rates };
+            Check("modes leave a dynamic refresh rate alone", Profile.Named("Turbo").RateFor(smooth) == null && Profile.Named("Quiet").RateFor(smooth) == null && Profile.Named("Turbo").RateFor(panel) == 120);
+            var tune = new ColorTuning { Strength = 120, Contrast = 110, Midtones = 90 };
+            var again = ColorTuning.Parse(tune.Save());
+            Check("picture settings round trip", again.Strength == 120 && again.Contrast == 110 && again.Midtones == 90 && !again.Normal);
+            Check("damaged picture settings ignored", new[] { null, "", "120|110", "120|110|999", "a|100|100", "-90|100|100" }.All(s => ColorTuning.Parse(s).Normal));
+            var straight = new ColorTuning().Curve(); var bent = tune.Curve();
+            Check("normal picture is a straight line", straight.Length == 2049 && straight[0] == 0 && straight[1024] == 0.5 && straight[2048] == 1);
+            Check("picture curve only rises", bent[0] == 0 && bent[2048] == 1 && Enumerable.Range(1, 2048).Where(i => i != 1024 && i != 1025).All(i => bent[i] >= bent[i - 1]));
+            Check("picture settings told apart", tune.Fits(bent) && !new ColorTuning().Fits(bent) && !tune.Fits(null) && !new ColorTuning { Strength = 120 }.Fits(straight) && new ColorTuning { Strength = 120 }.Fits(new ColorTuning { Strength = 90 }.Curve()));
+            var mix = tune.Matrix();
+            Check("grays stay gray at any color strength", Enumerable.Range(0, 3).All(r2 => Math.Abs(mix[r2 * 3] + mix[r2 * 3 + 1] + mix[r2 * 3 + 2] - 1) < 1e-9) && new ColorTuning().Matrix().SequenceEqual(new double[] { 1, 0, 0, 0, 1, 0, 0, 0, 1 }));
+            string programs = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+            Check("only the group's own programs are ended", SoftwareGroup.Dell.Owns(programs + @"\Dell\TechHub\Dell.TechHub.exe") && !SoftwareGroup.Dell.Owns(programs + @"\DellFake\x.exe") && !SoftwareGroup.Dell.Owns(@"C:\Users\x\Dell\a.exe") && !SoftwareGroup.Dell.Owns(null) &&
+                SoftwareGroup.Intel.Owns(programs + @"\WindowsApps\AppUp.IntelArcSoftware_1_x64__8j3eq9eme6ctt\a.exe") && !SoftwareGroup.Intel.Owns(programs + @"\Intel\a.exe"));
             // Walk every limit to every other, checking each intermediate state Dell would see.
             bool legal = true;
             for (int from = 55; from <= 100; from++)

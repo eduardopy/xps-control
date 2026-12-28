@@ -7,7 +7,7 @@ if not exist "%CSC%" (
   echo The Windows C# compiler was not found at %CSC%
   goto end
 )
-"%CSC%" /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 /win32manifest:app.manifest /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Management.dll /r:System.Xml.dll /out:XpsControl.exe Hardware.cs Settings.cs Ui.cs SelfTest.cs
+"%CSC%" /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 /win32manifest:app.manifest /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Management.dll /r:System.Xml.dll /out:XpsControl.exe Hardware.cs Settings.cs Extras.cs Ui.cs SelfTest.cs
 if errorlevel 1 (echo Build failed. See the text above.) else (echo Built XpsControl.exe in this folder.)
 :end
 popd

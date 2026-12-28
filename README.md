@@ -1,12 +1,12 @@
-# XPS Control 0.6.0
+# XPS Control 0.7.0
 
 A small tray app for Dell laptops that puts the useful controls in one compact window: Quiet, Balanced and Turbo modes
 that you can edit, refresh rate, display profiles, brightness, live graphs and fan speed, sleep and lid settings, presence sensing,
-touchpad, Wi-Fi band, an 80% charge alert, Windows' suggestions and pausing Dell's background software. Dell thermal modes and charge limits appear on laptops that offer them.
+touchpad, sound, picture settings, Wi-Fi band, an 80% charge alert, Windows' suggestions and pausing Dell's and Intel's background software. Dell thermal modes and charge limits appear on laptops that offer them.
 One exe of about 200 KB. It uses .NET Framework 4.8, which Windows 11 already includes. No service, no updater,
 no network access, and no polling while the window is hidden. The live graphs stay in memory and are never sent anywhere.
 
-**Status:** modes, refresh rate, display, power, presence, touchpad and Intel settings, and pausing Dell's software, were tested on an XPS 13
+**Status:** modes, refresh rate, display, power, presence, touchpad, sound and Intel settings, and pausing software, were tested on an XPS 13
 DX13260. The Wi-Fi band, starting with Windows and following the charger were tested only with a simulated laptop.
 
 - `XpsControl.exe` asks for administrator rights, because Dell's firmware refuses its calls without them.
@@ -63,7 +63,9 @@ source stays within C# 5. With the .NET SDK, `dotnet build -c Release` works too
 - Wi-Fi band: the card's own Preferred Band setting, through Windows' `Set-NetAdapterAdvancedProperty`.
 - Start with Windows: a copy in `C:\Program Files\XPS Control` and a scheduled task named XPS Control.
 - BIOS menu: `shutdown /r /fw`. It changes no BIOS setting.
-- Dell's software: four services are stopped and disabled. Their old settings are kept in `HKLM\SOFTWARE\XpsControl\DellServices`.
+- Dynamic refresh rate: Windows' `SetDisplayConfig` (Windows 11). Sound: Windows' Core Audio.
+- Dell's software: four services are stopped and disabled, and the programs they left running are ended. Their old settings are kept in
+  `HKLM\SOFTWARE\XpsControl\DellServices`. Intel's graphics apps work the same way, under `IntelServices`.
 
 Interface facts came from the Linux kernel's Dell drivers, Dell's libsmbios token list, Intel's public API header and
 the notes in github.com/pinboxltd/xps-helper. No code was copied from any of them.
