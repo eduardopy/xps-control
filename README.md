@@ -1,5 +1,8 @@
 # XPS Control 0.9.0
 
+> **Unofficial and experimental.** Not made, endorsed or supported by Dell, Intel or Microsoft; their names belong to them. It changes real
+> laptop settings and comes without warranty. So far it has been tested on one laptop.
+
 A small tray app for Dell laptops that puts the useful controls in one compact window: Quiet, Balanced and Turbo modes
 that you can edit, refresh rate, display profiles, brightness, live graphs and fan speed, sleep and lid settings, presence sensing,
 touchpad, sound, picture settings, Wi-Fi band, an 80% charge alert, automatic modes, an update check, startup apps, Windows' suggestions and pausing Dell's and Intel's background software. Dell thermal modes and charge limits appear on laptops that offer them.
@@ -18,6 +21,22 @@ plugged in, comes back when the charger changes. Turn that off under Modes, Foll
 Every change is read back from the laptop, and a refusal is shown. Settings stay after you close or delete the app.
 Before deleting it, choose Balanced, set Dell's software to Running and turn Start with Windows off. Then delete
 `C:\Program Files\XPS Control` as well.
+
+## Tested laptops
+
+| Laptop | Windows | What works | Not offered by the laptop |
+|---|---|---|---|
+| XPS 13 DX13260 (2026, Intel Core 5 320, BIOS 1.6.0) | 11, 25H2 and 26H2 | Everything on this page, except as said under Status | Dell thermal modes, charge limit |
+
+The app looks for each feature instead of the model, so other Dell laptops may work, and what is missing is hidden. **Dell thermal modes and charge
+limits have not yet run on a laptop that offers them.** AMD, Snapdragon and NVIDIA models are untested, and graphics cards cannot be switched.
+
+To add a laptop, open the System page, click **Copy report** and paste it into an issue with what worked and what did not. It has no serial numbers.
+
+## Without Dell's software
+
+None of Dell's apps are needed. On a clean Windows 11 with the normal drivers from Windows Update, only the fan speed is missing: it is read through a
+driver that comes with Dell's apps, and the Home page then shows the download speed instead. The Intel settings come with Intel's graphics driver.
 
 ## Modes
 
@@ -74,3 +93,7 @@ source stays within C# 5. With the .NET SDK, `dotnet build -c Release` works too
 
 Interface facts came from the Linux kernel's Dell drivers, Dell's libsmbios token list, Intel's public API header and
 the notes in github.com/pinboxltd/xps-helper. No code was copied from any of them.
+
+## License
+
+MIT, see `LICENSE`.
