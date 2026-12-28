@@ -1,4 +1,4 @@
-# XPS Control 0.11.0
+# XPS Control 0.11.1
 
 > **Unofficial and experimental.** Not made, endorsed or supported by Dell, Intel or Microsoft; their names belong to them. It changes real
 > laptop settings and comes without warranty. So far it has been tested on one laptop.
@@ -41,14 +41,14 @@ driver that comes with Dell's apps, and the Home page then shows the download sp
 
 ## Modes
 
-| Mode | Windows power mode | Refresh rate |
-|---|---|---|
-| Quiet | Efficiency | 60 Hz |
-| Balanced | Balanced | Left as it is |
-| Performance | Performance | Highest |
+| Mode | Windows power mode | CPU boost | Refresh rate |
+|---|---|---|---|
+| Quiet | Efficiency | Off | 60 Hz |
+| Balanced | Balanced | On | Left as it is |
+| Performance | Performance | On | Highest |
 
-**CPU boost** is a switch of its own on the Home page, and the modes leave it alone. On the Modes page you can still tie it to a mode. On the tested
-laptop, boost off holds the CPU at 1.4 GHz under full load instead of about 3 GHz. Until 0.10 the modes set it: Quiet turned it off, and Performance was called Turbo.
+Picking a mode sets **CPU boost** too. Its switch on the Home page and in the tray menu changes it afterwards without leaving the mode, until a mode is picked
+again. On the tested laptop, boost off holds the CPU at 1.4 GHz under full load instead of about 3 GHz. Performance was called Turbo until 0.10.
 
 The power mode is the one in Windows' own settings, and like there, it and the boost count for one power source: on battery or plugged in.
 These are the originals. Change any of them on the Modes page. With Auto refresh rate on, the modes leave the refresh rate alone.

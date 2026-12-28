@@ -15,7 +15,7 @@ using Microsoft.Win32;
 
 namespace XpsControl
 {
-    static class App { public const string Version = "0.11.0"; }
+    static class App { public const string Version = "0.11.1"; }
 
     /// <summary>A failure whose message is fit to show to the user.</summary>
     class HardwareException : Exception { public HardwareException(string m) : base(m) { } }
@@ -311,7 +311,7 @@ namespace XpsControl
         public static string With(string saved, bool pluggedIn, uint mode) { var old = Read(saved); return pluggedIn ? mode + "|" + old.Item2 : old.Item1 + "|" + mode; }
     }
 
-    /// <summary>One-click modes: a power mode and a refresh rate. Boost is a setting of its own; null leaves it alone, unless the owner ties it to a mode.</summary>
+    /// <summary>One-click modes: a power mode, a refresh rate and CPU boost. Boost can be switched afterwards without leaving the mode; null leaves it alone.</summary>
     class Profile
     {
         public string Name; public Guid Power; public bool? Boost; public ScreenRate Screen;
@@ -320,21 +320,21 @@ namespace XpsControl
         {
             return new[]
             {
-                new Profile { Name = "Quiet", Power = PowerModes.Efficiency, Screen = ScreenRate.Everyday },
-                new Profile { Name = "Balanced", Power = PowerModes.Balanced, Screen = ScreenRate.Keep },
-                new Profile { Name = "Performance", Power = PowerModes.Performance, Screen = ScreenRate.Highest }
+                new Profile { Name = "Quiet", Power = PowerModes.Efficiency, Boost = false, Screen = ScreenRate.Everyday },
+                new Profile { Name = "Balanced", Power = PowerModes.Balanced, Boost = true, Screen = ScreenRate.Keep },
+                new Profile { Name = "Performance", Power = PowerModes.Performance, Boost = true, Screen = ScreenRate.Highest }
             };
         }
 
         public static Profile[] All = Defaults();
 
-        public string Note
+        public string Note { get { return NoteWith(Boost); } }
+
+        /// <summary>What the mode is, with boost as it is now.</summary>
+        public string NoteWith(bool? boost)
         {
-            get
-            {
-                string power = Power == PowerModes.Efficiency ? "Efficiency" : Power == PowerModes.Performance ? "Performance" : "Balanced";
-                return power + " power" + (Boost == null ? "" : Boost.Value ? ", boost on" : ", boost off");
-            }
+            string power = Power == PowerModes.Efficiency ? "Efficiency" : Power == PowerModes.Performance ? "Performance" : "Balanced";
+            return power + " power" + (boost == null ? "" : boost.Value ? ", boost on" : ", boost off");
         }
 
         /// <summary>The owner's own version of a mode, as text for the registry.</summary>
@@ -375,11 +375,11 @@ namespace XpsControl
 
         public static ModeState Read(IHardware hw) { return new ModeState { PluggedIn = hw.PluggedIn, Power = hw.ReadPowerMode(), Boost = hw.ReadBoost(), Screen = hw.ReadRefresh(), Prefer = hw.GetOption(Slot(hw.PluggedIn)) }; }
 
-        /// <summary>The mode the laptop is in now; null for any other mix of settings.</summary>
+        /// <summary>The mode the laptop is in now; null for any other mix of settings. Boost only settles it between two that are otherwise alike.</summary>
         public static Profile Match(ModeState s)
         {
-            var fits = All.Where(p => p.Power == s.Power && (s.Boost == null || p.Boost == null || s.Boost == p.Boost) && (p.RateFor(s.Screen) == null || p.RateFor(s.Screen) == s.Screen.Current)).ToList();
-            return fits.FirstOrDefault(p => p == Named(s.Prefer)) ?? fits.FirstOrDefault();
+            var fits = All.Where(p => p.Power == s.Power && (p.RateFor(s.Screen) == null || p.RateFor(s.Screen) == s.Screen.Current)).ToList();
+            return fits.FirstOrDefault(p => p == Named(s.Prefer)) ?? fits.FirstOrDefault(p => p.Boost == s.Boost) ?? fits.FirstOrDefault();
         }
 
         /// <summary>Tries every part, so that one refusal does not stop the others, then names what failed.</summary>

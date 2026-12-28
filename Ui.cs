@@ -711,6 +711,7 @@ namespace XpsControl
         ChoiceRow<string> modeRow;
         ChoiceRow<int> rateRow;
         ChoiceRow<bool> homeBoost;
+        Label boostNote;
         Label modeNote;
         readonly List<ToolStripMenuItem> modeItems = new List<ToolStripMenuItem>();
 
@@ -724,7 +725,7 @@ namespace XpsControl
             {
                 Heading("CPU boost");
                 homeBoost = AddRow(new[] { Choice(false, "Off"), Choice(true, "On") }, on => Apply("CPU boost", () => hw.SetBoost(on), RefreshModes, "CPU boost is " + (on ? "on" : "off") + (hw.PluggedIn ? " while plugged in." : " on battery.")));
-                Note("Off is cooler and quieter, but much slower. Windows keeps one setting for battery and one for plugged in; this is the one in use.");
+                boostNote = Note("");
             }
             if (now.Screen != null)
             {
@@ -774,18 +775,22 @@ namespace XpsControl
             var mode = Profile.Match(now);
             modeRow.Select(mode == null ? "" : mode.Name, mode != null);
             int? hz = mode == null ? null : mode.RateFor(now.Screen);
-            modeNote.Text = mode == null ? "Your own mix of settings. Pick a mode to replace it." : mode.Note + (hz == null ? "." : ", " + hz + " Hz.");
+            modeNote.Text = mode == null ? "Your own mix of settings. Pick a mode to replace it." : mode.NoteWith(now.Boost) + (hz == null ? "." : ", " + hz + " Hz.");
             if (rateRow != null && now.Screen != null) rateRow.Select(now.Screen.Auto ? 0 : now.Screen.Dynamic ? RefreshState.Dynamically : now.Screen.Current);
             foreach (var item in modeItems) item.Checked = mode != null && (string)item.Tag == mode.Name;
-            if (homeBoost != null) homeBoost.Select(now.Boost == true, now.Boost != null);
-            if (boostItem != null) boostItem.Checked = now.Boost == true;
+            if (homeBoost != null)
+            {
+                homeBoost.Select(now.Boost == true, now.Boost != null);
+                boostNote.Text = "Picking a mode also sets this: " + string.Join(", ", Profile.All.Select(p => p.Name + (p.Boost == null ? " leaves it" : p.Boost.Value ? " on" : " off"))) + ". You can switch it here afterwards. Off is cooler and quieter, but much slower.";
+            }
+            if (boostItem != null) { boostItem.Checked = now.Boost == true; boostItem.Text = "CPU boost: " + (now.Boost == true ? "on" : "off"); }
             if (rateItem != null && now.Screen != null)
             {
                 int set = now.Screen.Auto ? 0 : now.Screen.Dynamic ? RefreshState.Dynamically : now.Screen.Current;
                 rateItem.Text = "Refresh rate: " + RateName(set);
                 foreach (ToolStripMenuItem item in rateItem.DropDownItems) item.Checked = (int)item.Tag == set;
             }
-            tray.Text = "XPS Control" + (mode == null ? "" : ": " + mode.Name);
+            tray.Text = "XPS Control" + (mode == null ? "" : ": " + mode.Name + (now.Boost == null ? "" : now.Boost.Value ? ", boost on" : ", boost off"));
             ShowEditor();
         }
 
@@ -1015,7 +1020,14 @@ namespace XpsControl
             if (old.PluggedIn != hw.PluggedIn) { later.Add(Tuple.Create(mode, old, why)); return; }
             try
             {
-                if (!await Run(() => { if (Profile.Match(Profile.Read(hw)) != Profile.Named(mode)) return false; Profile.Restore(hw, old); return true; })) return;
+                if (!await Run(() =>
+                {
+                    var now = Profile.Read(hw); var used = Profile.Named(mode);
+                    if (Profile.Match(now) != used) return false;
+                    if (used.Boost != null && now.Boost != used.Boost) old.Boost = null; // the owner has switched it since
+                    Profile.Restore(hw, old);
+                    return true;
+                })) return;
                 await RefreshModes();
                 popup.Say(modeRow == null || Profile.Match(old) == null ? "Your own mix" : Profile.Match(old).Name, why);
             }
@@ -1282,9 +1294,9 @@ namespace XpsControl
 
         // ---- Battery page ----
 
-        /// <summary>Where a mode's measurements are kept: as usual, then with boost off, which makes a big difference.</summary>
-        static string[] DrainSlots(string mode) { return new[] { Drain + mode, Drain + mode + BoostOff }; }
-        const string BoostOff = ", boost off", Drain = "Drain ", Measuring = "Compare modes", AppHours = "App list hours";
+        /// <summary>Where a mode's measurements are kept: as the mode is, then with boost switched on or off afterwards, which makes a big difference.</summary>
+        static string[] DrainSlots(string mode) { return new[] { Drain + mode, Drain + mode + BoostOn, Drain + mode + BoostOff }; }
+        const string BoostOn = ", boost on", BoostOff = ", boost off", Drain = "Drain ", Measuring = "Compare modes", AppHours = "App list hours";
         Label lifeText;
         Bars dayBars, appBars, modeBars;
         ChoiceRow<int> periodRow;
@@ -1397,7 +1409,7 @@ namespace XpsControl
         async Task ShowMeasured()
         {
             var now = await Run(() => Profile.All.SelectMany(p => DrainSlots(p.Name)).Select(slot => Tuple.Create(slot, ModeDrain.Parse(hw.GetOption(slot)))).ToList());
-            modeBars.Show(now.Where(m => m.Item2.Hours > 0 || !m.Item1.EndsWith(BoostOff)).Select(m =>
+            modeBars.Show(now.Where(m => m.Item2.Hours > 0 || !(m.Item1.EndsWith(BoostOn) || m.Item1.EndsWith(BoostOff))).Select(m =>
             {
                 var d = m.Item2; double? lasts = d.Lasts(fullWh);
                 return new BarLine { Label = m.Item1.Substring(Drain.Length), First = lasts ?? 0, Text = lasts != null ? Time(lasts.Value) + ", from " + Time(d.Hours) : d.Hours > 0 ? Time(d.Hours) + " measured so far" : "not measured yet" };
@@ -1415,7 +1427,7 @@ namespace XpsControl
                 {
                     int? left = hw.ReadBatteryLeft();
                     var state = left == null ? null : Profile.Read(hw); var mode = state == null ? null : Profile.Match(state);
-                    string slot = mode == null ? null : DrainSlots(mode.Name)[state.Boost == false ? 1 : 0];
+                    string slot = mode == null ? null : DrainSlots(mode.Name)[state.Boost == null || state.Boost == (mode.Boost ?? true) ? 0 : state.Boost.Value ? 1 : 2];
                     var more = meter.Step(DateTime.UtcNow, left, slot);
                     if (more == null) return false;
                     var all = ModeDrain.Parse(hw.GetOption(slot));

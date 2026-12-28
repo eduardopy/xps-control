@@ -50,7 +50,7 @@ namespace XpsControl
                 return m == null ? "none" : m.Name;
             };
             Check("modes recognised", mode(PowerModes.Efficiency, false, 60, false) == "Quiet" && mode(PowerModes.Balanced, true, 100, false) == "Balanced" && mode(PowerModes.Performance, true, 120, false) == "Performance");
-            Check("boost does not change the mode", mode(PowerModes.Efficiency, true, 60, false) == "Quiet" && mode(PowerModes.Balanced, false, 100, false) == "Balanced" && mode(PowerModes.Performance, false, 120, false) == "Performance");
+            Check("switching boost does not leave the mode", mode(PowerModes.Efficiency, true, 60, false) == "Quiet" && mode(PowerModes.Balanced, false, 100, false) == "Balanced" && mode(PowerModes.Performance, false, 120, false) == "Performance");
             Check("other mixes are no mode", mode(PowerModes.Performance, true, 60, false) == "none" && mode(PowerModes.Efficiency, true, 120, false) == "none");
             Check("shortcut order", Profile.After(null).Name == "Balanced" && Profile.After(Profile.Named("Balanced")).Name == "Performance" && Profile.After(Profile.Named("Performance")).Name == "Quiet");
             var alert = new ChargeAlert();
@@ -66,9 +66,10 @@ namespace XpsControl
             Check("auto refresh and missing boost do not block a mode", mode(PowerModes.Performance, true, 60, true) == "Performance" && mode(PowerModes.Efficiency, null, 60, false) == "Quiet");
             var quiet = Profile.Named("Quiet");
             var copy = Profile.Parse("Quiet", quiet.Save());
-            Check("saved mode round trip", copy.Power == quiet.Power && copy.Boost == quiet.Boost && copy.Screen == ScreenRate.Everyday && copy.Note == "Efficiency power");
+            Check("saved mode round trip", copy.Power == quiet.Power && copy.Boost == quiet.Boost && copy.Screen == ScreenRate.Everyday && copy.Note == "Efficiency power, boost off" && copy.NoteWith(true) == "Efficiency power, boost on" && copy.NoteWith(null) == "Efficiency power");
             var tied = Profile.Parse("Quiet", new Profile { Power = PowerModes.Efficiency, Boost = false }.Save());
-            Check("boost can still be tied to a mode", tied.Boost == false && tied.Note == "Efficiency power, boost off" && Profile.Parse("Quiet", PowerModes.Efficiency + "|1|0").Boost == true && Profile.Parse("Quiet", PowerModes.Efficiency + "|x|0") == null);
+            var free = Profile.Parse("Quiet", new Profile { Power = PowerModes.Efficiency }.Save());
+            Check("a mode can set boost or leave it alone", free.Boost == null && free.Note == "Efficiency power" && tied.Boost == false && tied.Note == "Efficiency power, boost off" && Profile.Parse("Quiet", PowerModes.Efficiency + "|1|0").Boost == true && Profile.Parse("Quiet", PowerModes.Efficiency + "|x|0") == null);
             string guid = PowerModes.Balanced.ToString();
             Check("damaged saved mode ignored", new[] { null, "", "x|1|0", guid + "|2|0", guid + "|1|0|0", guid + "|1|9", Guid.NewGuid() + "|1|0" }.All(s => Profile.Parse("Quiet", s) == null));
             var owner = new DemoHardware(true);
@@ -161,7 +162,7 @@ namespace XpsControl
             Check("low battery acts once per charge", !weak.Due(40, false, 30) && weak.Due(30, false, 30) && !weak.Due(29, false, 30) && !weak.Due(33, false, 30) && !weak.Due(28, false, 30) && !weak.Due(28, true, 30) && weak.Due(28, false, 30));
             var pretend = new DemoHardware(true); pretend.SetBoost(false); pretend.SetRefresh(48);
             var mine = Profile.Read(pretend);
-            Profile.Named("Turbo").Apply(pretend); bool turbo = pretend.ReadRefresh().Current == 120 && pretend.ReadBoost() == false; pretend.SetBoost(true);
+            Profile.Named("Turbo").Apply(pretend); bool turbo = pretend.ReadRefresh().Current == 120 && pretend.ReadBoost() == true;
             Profile.Restore(pretend, mine);
             Check("own mix comes back after an app closes", turbo && Profile.Match(mine).Name == "Balanced" && pretend.ReadBoost() == false && pretend.ReadRefresh().Current == 48 && pretend.ReadPowerMode() == mine.Power);
             Check("menu readings, without what is missing", MainForm.LiveLine(new LiveState()) == "No live readings" && MainForm.LiveLine(new LiveState { Fan = 0 }) == "fan off" && MainForm.LiveLine(new LiveState { Cpu = 12, Fan = 2100 }).StartsWith("CPU 12%  "));
