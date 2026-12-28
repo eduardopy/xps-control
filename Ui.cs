@@ -64,7 +64,8 @@ namespace XpsControl
         readonly IHardware hw;
         readonly Theme theme = Theme.FromWindows();
         readonly float scale;
-        readonly FlowLayoutPanel body;
+        readonly FlowLayoutPanel body, left, right;
+        FlowLayoutPanel into; // where the next label or row goes
         readonly Label status, battery, live;
         bool polling;
         readonly NotifyIcon tray;
@@ -86,9 +87,16 @@ namespace XpsControl
 
             body = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoSize = true, Padding = new Padding(S(16), S(12), S(16), S(14)) };
             Controls.Add(body);
+            into = body;
             battery = AddLabel(hw.Model, theme.Muted);
             live = AddLabel(" ", theme.Muted);
-            status = AddLabel("Reading the laptop…", theme.Muted);
+            var columns = new FlowLayoutPanel { FlowDirection = FlowDirection.LeftToRight, WrapContents = false, AutoSize = true, Margin = Padding.Empty };
+            left = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoSize = true, Margin = new Padding(0, 0, S(20), 0) };
+            right = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoSize = true, Margin = Padding.Empty };
+            columns.Controls.Add(left); columns.Controls.Add(right);
+            body.Controls.Add(columns);
+            status = AddLabel("Reading the laptop…", theme.Muted, 10);
+            status.MaximumSize = new Size(2 * RowWidth + S(20), 0);
 
             tray = new NotifyIcon { Icon = Icon, Text = "XPS Control", Visible = true, ContextMenuStrip = new ContextMenuStrip() };
             tray.ContextMenuStrip.Items.Add("Open", null, (s, e) => Popup());
@@ -105,7 +113,7 @@ namespace XpsControl
         {
             var l = new Label { Text = text, ForeColor = color, AutoSize = true, MaximumSize = new Size(RowWidth, 0), Margin = new Padding(0, S(top), 0, S(4)) };
             if (bold) l.Font = new Font(Font, FontStyle.Bold);
-            body.Controls.Add(l);
+            into.Controls.Add(l);
             return l;
         }
 
@@ -115,7 +123,7 @@ namespace XpsControl
         {
             var row = new ChoiceRow<T>(theme, S(36), S(4), choices, pick);
             row.Panel.Dock = DockStyle.None; row.Panel.Width = RowWidth;
-            body.Controls.Add(row.Panel);
+            into.Controls.Add(row.Panel);
             return row;
         }
 
@@ -143,17 +151,20 @@ namespace XpsControl
         async Task Build()
         {
             var problems = new List<string>();
-            Func<string, Func<Task>, Task> Section = async (name, add) =>
+            Func<string, FlowLayoutPanel, Func<Task>, Task> Section = async (name, column, add) =>
             {
+                into = column;
                 try { await add(); } catch (Exception e) { problems.Add(name + ": " + e.Message); }
-                body.Controls.SetChildIndex(status, body.Controls.Count - 1);
                 Fit();
             };
-            await Section("Windows power mode", BuildPower);
-            await Section("CPU boost", BuildBoost);
-            await Section("Thermal mode", BuildThermal);
-            await Section("Battery", BuildCharge);
-            await Section("Dell software", BuildDellSoftware);
+            await Section("Modes", left, BuildModes);
+            await Section("Screen power saving", right, BuildScreenSaving);
+            await Section("Thermal mode", left, BuildThermal);
+            await Section("Battery", right, BuildCharge);
+            await Section("Dell software", left, BuildDellSoftware);
+            into = right;
+            BuildShortcuts();
+            into = left;
             var report = AddRow(new[] { Choice(0, "Copy report"), Choice(1, "Hide to tray") }, async i =>
             {
                 if (i == 1) { Hide(); return; }
@@ -162,34 +173,119 @@ namespace XpsControl
                 catch (Exception e) { Say(e.Message, true); }
             });
             report.Panel.Margin = new Padding(0, S(16), 0, S(6));
-            body.Controls.SetChildIndex(status, body.Controls.Count - 1);
             Say(problems.Count == 0 ? "Ready." : string.Join("\n", problems), problems.Count > 0);
+            SystemEvents.PowerModeChanged += PowerChanged;
+            FollowCharger();
             await Poll();
         }
 
-        async Task BuildPower()
+        ChoiceRow<string> modeRow;
+        ChoiceRow<Guid> powerRow;
+        ChoiceRow<bool> boostRow;
+        ChoiceRow<int> rateRow;
+        Label modeNote;
+
+        /// <summary>The one-click modes, then each setting they are made of. Changing one updates how all of them show.</summary>
+        async Task BuildModes()
         {
-            var now = await Run(hw.ReadPowerMode);
+            var now = await Run(() => Profile.Read(hw));
+            Heading("Mode");
+            modeRow = AddRow(Profile.All.Select(p => Choice(p.Name, p.Name)), ApplyMode);
+            modeNote = AddLabel("", theme.Muted, 4);
+
             Heading("Windows power mode");
-            ChoiceRow<Guid> row = null;
             var names = new[] { Choice(PowerModes.Efficiency, "Efficiency"), Choice(PowerModes.Balanced, "Balanced"), Choice(PowerModes.Performance, "Performance") };
-            row = AddRow(names, m => Apply(names.First(n => n.Key == m).Value + " power mode", () => hw.SetPowerMode(m),
-                async () => row.Select(await Run(hw.ReadPowerMode))));
-            row.Select(now);
+            powerRow = AddRow(names, m => Apply(names.First(n => n.Key == m).Value + " power mode", () => hw.SetPowerMode(m), RefreshModes));
+
+            if (now.Boost != null)
+            {
+                Heading("CPU boost");
+                boostRow = AddRow(new[] { Choice(true, "On (faster)"), Choice(false, "Off (cooler, quieter)") }, on => Apply(on ? "CPU boost on" : "CPU boost off", () => hw.SetBoost(on), RefreshModes));
+            }
+            if (now.Screen != null)
+            {
+                into = right;
+                Heading("Screen refresh rate");
+                var rates = RefreshRules.Choices(now.Screen).Select(r => Choice(r, r + " Hz"));
+                rateRow = AddRow(new[] { Choice(0, "Auto") }.Concat(rates), hz => Apply(hz == 0 ? "Auto refresh rate" : hz + " Hz", () => hw.SetRefresh(hz), RefreshModes));
+                AddLabel("Higher is smoother, lower saves battery. Auto uses " + now.Screen.Rates.Max() + " Hz plugged in and " + RefreshRules.Everyday(now.Screen.Rates) + " Hz on battery, while this app is running.", theme.Muted, 4);
+            }
+            ShowModes(now);
+
+            var menu = tray.ContextMenuStrip.Items;
+            menu.Insert(1, new ToolStripSeparator());
+            for (int i = 0; i < Profile.All.Length; i++)
+            {
+                string name = Profile.All[i].Name;
+                menu.Insert(2 + i, new ToolStripMenuItem(name + " mode", null, (s, e) => ApplyMode(name)));
+            }
+            menu.Insert(2 + Profile.All.Length, new ToolStripSeparator());
         }
 
-        async Task BuildBoost()
+        void ApplyMode(string name) { Apply(name + " mode", () => Profile.All.First(p => p.Name == name).Apply(hw), RefreshModes); }
+
+        async Task RefreshModes() { ShowModes(await Run(() => Profile.Read(hw))); }
+
+        void ShowModes(ModeState now)
         {
-            var now = await Run(hw.ReadBoost);
-            if (now == null) return;
-            Heading("CPU boost");
-            ChoiceRow<bool> row = null;
-            row = AddRow(new[] { Choice(true, "On (faster)"), Choice(false, "Off (cooler, quieter)") }, on => Apply(on ? "CPU boost on" : "CPU boost off", () => hw.SetBoost(on), async () =>
+            var mode = Profile.Match(now);
+            modeRow.Select(mode == null ? "" : mode.Name, mode != null);
+            int? hz = mode == null ? null : mode.RateFor(now.Screen);
+            modeNote.Text = mode == null ? "Your own mix of the settings below." : mode.Note + (hz == null ? "." : ", " + hz + " Hz.");
+            powerRow.Select(now.Power);
+            if (boostRow != null) boostRow.Select(now.Boost == true, now.Boost != null);
+            if (rateRow != null && now.Screen != null) rateRow.Select(now.Screen.Auto ? 0 : now.Screen.Current);
+        }
+
+        /// <summary>Follows the charger. Only changes anything if the owner chose Auto.</summary>
+        async void FollowCharger()
+        {
+            try
             {
-                var after = await Run(hw.ReadBoost);
-                row.Select(after == true, after != null);
+                await Run(() => { hw.ApplyAutoRefresh(); return 0; });
+                if (modeRow != null) await RefreshModes();
+            }
+            catch (Exception e) { Say(e.Message, true); }
+        }
+
+        void PowerChanged(object sender, PowerModeChangedEventArgs e)
+        {
+            if (e.Mode != Microsoft.Win32.PowerModes.Suspend && IsHandleCreated) BeginInvoke((Action)FollowCharger);
+        }
+
+        async Task BuildScreenSaving()
+        {
+            var now = await Run(hw.ReadScreenSaving);
+            if (now == null) return;
+            Heading("Screen power saving on battery (Intel)");
+            string[] words = now.Max == 3 ? new[] { "Off", "Low", "Medium", "High" } : null;
+            var levels = Enumerable.Range(0, now.Max + 1).Select(i => Choice(i, words != null ? words[i] : i == 0 ? "Off" : i.ToString()));
+            ChoiceRow<int> row = null;
+            row = AddRow(levels, l => Apply(l == 0 ? "Screen power saving off" : "Screen power saving", () => hw.SetScreenSaving(l), async () =>
+            {
+                var after = await Run(hw.ReadScreenSaving);
+                row.Select(after == null ? 0 : after.Level, after != null);
             }));
-            row.Select(now.Value);
+            AddLabel("Dims the backlight and adjusts contrast to match. Off gives the truest picture.", theme.Muted, 4);
+            row.Select(now.Level);
+        }
+
+        /// <summary>Things this app leaves to the BIOS and to Windows, one click away.</summary>
+        void BuildShortcuts()
+        {
+            Heading("Shortcuts");
+            AddRow(new[] { Choice(0, "BIOS menu…"), Choice(1, "Windows updates"), Choice(2, "Uninstall apps") }, i =>
+            {
+                if (i == 0)
+                {
+                    if (MessageBox.Show(this, "Restart into the BIOS menu now?\n\nSave your work first. Changes you make in that menu can stop Windows from starting, so only touch settings you know.",
+                        "XPS Control", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.OK)
+                        Apply("Restarting into the BIOS menu", hw.RestartToBios, () => Task.FromResult(0), "Restarting into the BIOS menu.");
+                    return;
+                }
+                try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(i == 1 ? "ms-settings:windowsupdate" : "ms-settings:appsfeatures") { UseShellExecute = true }); }
+                catch (Exception e) { Say(e.Message, true); }
+            });
         }
 
         async Task BuildDellSoftware()
@@ -218,8 +314,8 @@ namespace XpsControl
         async Task BuildThermal()
         {
             var now = await Run(hw.ReadThermal);
+            if (now == null) return; // the battery section says where to look instead
             Heading("Dell thermal mode");
-            if (now == null) { AddLabel("Dell does not let apps change it on this laptop.", theme.Muted); return; }
             ChoiceRow<Thermal> row = null;
             var all = new[] { Choice(Thermal.Quiet, "Quiet"), Choice(Thermal.Cool, "Cool"), Choice(Thermal.Balanced, "Balanced"), Choice(Thermal.Performance, "Ultra") };
             var names = all.Where(c => (now.Supported & c.Key) != 0).ToList();
@@ -235,7 +331,7 @@ namespace XpsControl
             try { health = await Run(hw.ReadBatteryHealth); } catch (Exception) { } // some batteries do not say
             Heading("Battery");
             if (health != null) AddLabel(health, theme.Muted);
-            if (now == null) { AddLabel("Dell does not let apps change charging on this laptop. Look in the BIOS menu (F2 at startup).", theme.Muted); return; }
+            if (now == null) { AddLabel("This laptop does not let apps set a charge limit. Look in the BIOS menu (button below).", theme.Muted); return; }
             var all = new[] { Choice("Adaptive", "Adaptive"), Choice("Standard", "Standard"), Choice("Express", "Fast"), Choice("PrimAcUse", "Plugged in") };
             var names = all.Where(c => now.Supported.Count == 0 || now.Supported.Contains(c.Key)).ToList();
             ChoiceRow<string> row = null; Label caption = null; TrackBar slider = null;
@@ -272,7 +368,7 @@ namespace XpsControl
             t.KeyUp += (s, e) => { if (keys.Contains(e.KeyCode)) settleSoon(); };
             t.MouseWheel += (s, e) => settleSoon();
             settle.Tick += (s, e) => { if (Control.MouseButtons != MouseButtons.None) return; settle.Stop(); preview(t.Value); apply(t.Value); };
-            body.Controls.Add(t);
+            into.Controls.Add(t);
             return t;
         }
 
@@ -294,8 +390,11 @@ namespace XpsControl
 
         void Fit()
         {
-            ClientSize = body.PreferredSize;
             var a = Screen.PrimaryScreen.WorkingArea;
+            var want = body.PreferredSize;
+            int room = a.Height - S(60); // title bar and margins; a taller window scrolls
+            AutoScroll = want.Height > room;
+            ClientSize = new Size(want.Width + (AutoScroll ? SystemInformation.VerticalScrollBarWidth : 0), Math.Min(want.Height, room));
             Location = new Point(a.Right - Width - S(10), a.Bottom - Height - S(10));
         }
 
@@ -304,6 +403,7 @@ namespace XpsControl
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
             if (!exiting && e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; Hide(); return; }
+            SystemEvents.PowerModeChanged -= PowerChanged;
             timer.Stop(); tray.Visible = false; tray.Dispose();
             base.OnFormClosing(e);
         }
@@ -332,7 +432,7 @@ namespace XpsControl
             if (args.Contains("--self-test")) return SelfTest.Run();
             bool demo = args.Contains("--demo");
             bool first;
-            using (var one = new Mutex(true, "XpsControl.SingleInstance", out first))
+            using (var one = new Mutex(true, demo ? "XpsControl.Demo" : "XpsControl.SingleInstance", out first))
             {
                 if (!first) { MessageBox.Show("XPS Control is already running. Look for it in the tray.", "XPS Control"); return 1; }
                 Application.EnableVisualStyles();
@@ -381,6 +481,29 @@ namespace XpsControl
             Check("fan calls limited to reads", DiagRead.Allowed(0xfea3) && DiagRead.Allowed(0x02a3) && DiagRead.Allowed(0x10a3) &&
                 !new uint[] { 0x01a3, 0x30a3, 0x31a3, 0x34a3, 0x35a3, 0 }.Any(DiagRead.Allowed));
             Check("fan answers", DiagRead.Failed(0xffff, 0x02a3) && DiagRead.Failed(0x02a3, 0x02a3) && !DiagRead.Failed(2600, 0x02a3));
+            Check("token list text", Tokens.List(tokens) == "0343@0120=0005 034A@0130=0000" && Tokens.List(Tokens.Parse(null)) == "none");
+            var panel = new RefreshState { Current = 60, Rates = new List<int> { 30, 48, 60, 75, 100, 120 } };
+            Check("refresh choices", RefreshRules.Choices(panel).SequenceEqual(new[] { 60, 120 }) && RefreshRules.Everyday(new[] { 48, 59, 144 }) == 59);
+            Check("auto refresh follows the charger", RefreshRules.AutoRate(panel.Rates, true) == 120 && RefreshRules.AutoRate(panel.Rates, false) == 60);
+            Func<Guid, bool?, int, bool, string> mode = (p, b, hz, auto) =>
+            {
+                var m = Profile.Match(new ModeState { Power = p, Boost = b, Screen = new RefreshState { Current = hz, Auto = auto, Rates = panel.Rates } });
+                return m == null ? "none" : m.Name;
+            };
+            Check("modes recognised", mode(PowerModes.Efficiency, false, 60, false) == "Quiet" && mode(PowerModes.Balanced, true, 100, false) == "Balanced" && mode(PowerModes.Performance, true, 120, false) == "Turbo");
+            Check("other mixes are no mode", mode(PowerModes.Performance, true, 60, false) == "none" && mode(PowerModes.Efficiency, true, 60, false) == "none");
+            Check("auto refresh and missing boost do not block a mode", mode(PowerModes.Performance, true, 60, true) == "Turbo" && mode(PowerModes.Efficiency, null, 60, false) == "Quiet");
+            var demo = new DemoHardware(true);
+            bool each = true;
+            foreach (var p in Profile.All) { p.Apply(demo); each &= Profile.Match(Profile.Read(demo)) == p; }
+            Check("each mode shows as itself once set", each);
+            var ask = IntelScreen.Ask();
+            Check("Intel question", ask.Length == 44 && BitConverter.ToInt32(ask, 0) == 44 && ask[12] == 4 && ask[20] == 16 && ask[40] == 1);
+            ask[16] = 1; ask[25] = 1; ask[26] = 3; ask[27] = 3; // as the DX13260 answers on battery
+            var off = IntelScreen.Change(ask, 0); var low = IntelScreen.Change(ask, 1);
+            Check("Intel answer and changes", IntelScreen.Parse(ask).Level == 3 && IntelScreen.Parse(ask).Max == 3 && IntelScreen.Parse(off).Level == 0 && IntelScreen.Parse(low).Level == 1 && ask[27] == 3 && IntelScreen.Parse(new byte[44]) == null);
+            Check("Dell tool answers", DellAnswer.Read("0:\r\n   Name: Telemetry.State\r\n   Value: False\r\n   SupportedValues: [ True, False ]\r\n   IsReadOnly: False\r\n\r\nProgram exited with return code: 0") == "False [ True, False ]" &&
+                DellAnswer.Read("An unexpected error occurred.\r\nAccess to internal settings property \"ThermalMode\" is denied\r\n\r\nProgram exited with return code: 1") == "An unexpected error occurred. Access to internal settings property \"ThermalMode\" is denied" && DellAnswer.Read(null) == "no answer");
             // Walk every limit to every other, checking each intermediate state Dell would see.
             bool legal = true;
             for (int from = 55; from <= 100; from++)

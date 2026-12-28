@@ -1,19 +1,31 @@
-# XPS Control 0.2.0
+# XPS Control 0.3.0
 
-A small tray app for Dell laptops: Windows power mode, CPU boost, live readings, pausing Dell's background
-software, and Dell thermal modes and charge limits on laptops that offer them.
-One exe under 100 KB. It uses .NET Framework 4.8, which Windows 11 already includes. No service, no updater,
+A small tray app for Dell laptops that puts the useful controls in one window: one-click Quiet, Balanced and Turbo
+modes, Windows power mode, CPU boost, refresh rate, Intel's screen power saving, live readings and pausing Dell's
+background software. Dell thermal modes and charge limits appear on laptops that offer them.
+One exe of about 100 KB. It uses .NET Framework 4.8, which Windows 11 already includes. No service, no updater,
 no network access, and no polling while the window is hidden.
 
-**Status:** 0.1.2 ran its report on an XPS 13 DX13260. What is new in 0.2.0 was tested only with a simulated
-laptop.
+**Status:** the readings were checked on an XPS 13 DX13260. The buttons that change something were tested only with a
+simulated laptop.
 
-- `XpsControl.exe` asks for administrator rights, because Dell's firmware refuses changes without them.
+- `XpsControl.exe` asks for administrator rights, because Dell's firmware refuses its calls without them.
 - `XpsControl.exe --demo` shows the window with a pretend laptop and changes nothing.
 - **Copy report** copies what this laptop supports. It only reads, and leaves out serial numbers.
 
-Starting the app only reads. Every change is read back from the laptop, and a refusal is shown.
-Settings stay after you close or delete the app. Before deleting it, turn CPU boost on and set Dell's software to Running.
+Starting the app only reads, unless you turned on Auto refresh rate, which then follows the charger while the app runs.
+Every change is read back from the laptop, and a refusal is shown. Settings stay after you close or delete the app.
+Before deleting it, turn CPU boost on and set Dell's software to Running.
+
+## Modes
+
+| Mode | Windows power mode | CPU boost | Refresh rate |
+|---|---|---|---|
+| Quiet | Efficiency | Off | 60 Hz |
+| Balanced | Balanced | On | Left as it is |
+| Turbo | Performance | On | Highest |
+
+With Auto refresh rate on, the modes leave the refresh rate alone.
 
 ## Build
 
@@ -28,7 +40,10 @@ source stays within C# 5. With the .NET SDK, `dotnet build -c Release` works too
   `root\dcim\sysman\biosattributes`.
 - Power mode: `powrprof.dll` overlay calls, which Microsoft does not document.
 - CPU boost: `PERFBOOSTMODE` in the active power plan. The old values are kept in `HKLM\SOFTWARE\XpsControl`.
+- Refresh rate: Windows' `ChangeDisplaySettingsEx`, on the main screen. The Auto choice is kept in `HKLM\SOFTWARE\XpsControl`.
+- Screen power saving: Intel's Graphics Control Library, `ControlLib.dll`, which comes with the graphics driver.
+- BIOS menu: `shutdown /r /fw`. It changes no BIOS setting.
 - Dell's software: four services are stopped and disabled. Their old settings are kept in `HKLM\SOFTWARE\XpsControl\DellServices`.
 
-Interface facts came from the Linux kernel's Dell drivers and the notes in github.com/pinboxltd/xps-helper.
-No code was copied from either.
+Interface facts came from the Linux kernel's Dell drivers, Dell's libsmbios token list, Intel's public API header and
+the notes in github.com/pinboxltd/xps-helper. No code was copied from any of them.

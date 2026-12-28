@@ -26,8 +26,20 @@ namespace XpsControl
     /// <summary>Dell's background programs on this laptop. Paused: this app holds the settings needed to restore them.</summary>
     class DellSoftware { public int Services, Running, Programs; public long Megabytes; public bool Paused; }
 
+    /// <summary>Refresh rates the main screen offers at its current size. Auto: this app follows the charger.</summary>
+    class RefreshState { public int Current; public bool Auto; public List<int> Rates = new List<int>(); }
+
+    /// <summary>Intel's power saving for the built-in screen while on battery. Level 0 is off.</summary>
+    class ScreenSaving { public int Level, Max; }
+
     interface IHardware
     {
+        RefreshState ReadRefresh();         // null: the screen has only one rate
+        void SetRefresh(int hz);            // 0 turns on Auto
+        void ApplyAutoRefresh();            // does nothing unless Auto is on
+        ScreenSaving ReadScreenSaving();    // null: no Intel driver, or the screen has no such control
+        void SetScreenSaving(int level);
+        void RestartToBios();
         string Model { get; }
         ThermalState ReadThermal();         // null: the laptop has no such control
         void SetThermal(Thermal mode);
@@ -126,6 +138,11 @@ namespace XpsControl
             }
             return found;
         }
+
+        public static string List(Dictionary<int, Tuple<int, int>> tokens)
+        {
+            return tokens.Count == 0 ? "none" : string.Join(" ", tokens.OrderBy(t => t.Key).Select(t => t.Key.ToString("X4") + "@" + t.Value.Item1.ToString("X4") + "=" + t.Value.Item2.ToString("X4")));
+        }
     }
 
     static class ChargeRules
@@ -181,6 +198,160 @@ namespace XpsControl
         public static readonly Guid Efficiency = new Guid("961cc777-2547-4f9d-8174-7d86181b8a7a");
         public static readonly Guid Balanced = Guid.Empty;
         public static readonly Guid Performance = new Guid("ded574b5-45a0-4f42-8737-46345c09c238");
+    }
+
+    static class RefreshRules
+    {
+        /// <summary>60 Hz, or the nearest rate the screen has.</summary>
+        public static int Everyday(IEnumerable<int> rates) { return rates.OrderBy(r => Math.Abs(r - 60)).ThenByDescending(r => r).First(); }
+        public static int AutoRate(IEnumerable<int> rates, bool pluggedIn) { return pluggedIn ? rates.Max() : Everyday(rates); }
+        /// <summary>The rates worth a button: everyday, highest, and whatever is set now.</summary>
+        public static List<int> Choices(RefreshState s) { return new[] { Everyday(s.Rates), s.Rates.Max(), s.Current }.Distinct().OrderBy(r => r).ToList(); }
+    }
+
+    enum ScreenRate { Keep, Everyday, Highest }
+
+    class ModeState { public Guid Power; public bool? Boost; public RefreshState Screen; }
+
+    /// <summary>One-click modes: a power mode, CPU boost and refresh rate that belong together.</summary>
+    class Profile
+    {
+        public string Name, Note; public Guid Power; public bool Boost; public ScreenRate Screen;
+
+        public static readonly Profile[] All =
+        {
+            new Profile { Name = "Quiet", Note = "Windows efficiency mode, CPU boost off", Power = PowerModes.Efficiency, Boost = false, Screen = ScreenRate.Everyday },
+            new Profile { Name = "Balanced", Note = "Windows balanced mode, CPU boost on", Power = PowerModes.Balanced, Boost = true, Screen = ScreenRate.Keep },
+            new Profile { Name = "Turbo", Note = "Windows performance mode, CPU boost on", Power = PowerModes.Performance, Boost = true, Screen = ScreenRate.Highest }
+        };
+
+        /// <summary>The rate this mode sets; null when it leaves the screen alone. Auto refresh always wins.</summary>
+        public int? RateFor(RefreshState s)
+        {
+            if (s == null || s.Auto || Screen == ScreenRate.Keep) return null;
+            return Screen == ScreenRate.Highest ? s.Rates.Max() : RefreshRules.Everyday(s.Rates);
+        }
+
+        public static ModeState Read(IHardware hw) { return new ModeState { Power = hw.ReadPowerMode(), Boost = hw.ReadBoost(), Screen = hw.ReadRefresh() }; }
+
+        /// <summary>The mode the laptop is in now; null for any other mix of settings.</summary>
+        public static Profile Match(ModeState s)
+        {
+            return All.FirstOrDefault(p => p.Power == s.Power && (s.Boost == null || s.Boost == p.Boost) && (p.RateFor(s.Screen) == null || p.RateFor(s.Screen) == s.Screen.Current));
+        }
+
+        /// <summary>Tries every part, so that one refusal does not stop the others, then names what failed.</summary>
+        public void Apply(IHardware hw)
+        {
+            var problems = new List<string>();
+            Action<Action> Try = step => { try { step(); } catch (Exception e) { problems.Add(e.Message); } };
+            Try(() => hw.SetPowerMode(Power));
+            Try(() => { if (hw.ReadBoost() != null) hw.SetBoost(Boost); });
+            Try(() => { int? hz = RateFor(hw.ReadRefresh()); if (hz != null) hw.SetRefresh(hz.Value); });
+            if (problems.Count > 0) throw new HardwareException(Name + " mode is only partly set. " + string.Join(" ", problems));
+        }
+    }
+
+    /// <summary>Reads what Dell Optimizer's command-line tool prints for one setting.</summary>
+    static class DellAnswer
+    {
+        public static string Read(string text)
+        {
+            var lines = (text ?? "").Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0 && !l.StartsWith("Program exited")).ToList();
+            Func<string, string> field = n => lines.Where(l => l.StartsWith(n + ":")).Select(l => l.Substring(n.Length + 1).Trim()).FirstOrDefault();
+            if (field("Value") == null) return lines.Count == 0 ? "no answer" : string.Join(" ", lines);
+            return field("Value") + " " + (field("SupportedValues") ?? "") + (field("IsReadOnly") == "True" ? ", read only" : "");
+        }
+    }
+
+    /// <summary>
+    /// Intel's Graphics Control Library, which comes with the graphics driver. Only the panel power saving on battery is
+    /// used. The byte offsets follow the public structure ctl_power_optimization_settings_t, version 1.
+    /// </summary>
+    static class IntelScreen
+    {
+        const string Dll = "ControlLib.dll";
+        const CallingConvention C = CallingConvention.Cdecl;
+        const DllImportSearchPath System32 = DllImportSearchPath.System32; // this app runs as admin: never load it from the app's folder
+        [DefaultDllImportSearchPaths(System32)] [DllImport(Dll, CallingConvention = C)] static extern int ctlInit(byte[] args, out IntPtr api);
+        [DefaultDllImportSearchPaths(System32)] [DllImport(Dll, CallingConvention = C)] static extern int ctlClose(IntPtr api);
+        [DefaultDllImportSearchPaths(System32)] [DllImport(Dll, CallingConvention = C)] static extern int ctlEnumerateDevices(IntPtr api, ref uint count, IntPtr[] devices);
+        [DefaultDllImportSearchPaths(System32)] [DllImport(Dll, CallingConvention = C)] static extern int ctlEnumerateDisplayOutputs(IntPtr device, ref uint count, IntPtr[] outputs);
+        [DefaultDllImportSearchPaths(System32)] [DllImport(Dll, CallingConvention = C)] static extern int ctlGetPowerOptimizationCaps(IntPtr output, byte[] caps);
+        [DefaultDllImportSearchPaths(System32)] [DllImport(Dll, CallingConvention = C)] static extern int ctlGetPowerOptimizationSetting(IntPtr output, byte[] settings);
+        [DefaultDllImportSearchPaths(System32)] [DllImport(Dll, CallingConvention = C)] static extern int ctlSetPowerOptimizationSetting(IntPtr output, byte[] settings);
+
+        const int Size = 44, Feature = 12, Enabled = 16, Detail = 20, DetailSize = 16, Highest = 26, Level = 27, Method = 32, Source = 40;
+        const int PowerSaving = 4, Backlight = 1, OnBattery = 1;
+
+        static void Put(byte[] b, int at, int value) { BitConverter.GetBytes(value).CopyTo(b, at); }
+
+        /// <summary>An empty question about panel power saving on battery.</summary>
+        public static byte[] Ask()
+        {
+            var b = new byte[Size];
+            Put(b, 0, Size); b[4] = 1; Put(b, Feature, PowerSaving); Put(b, Detail, DetailSize); Put(b, Source, OnBattery);
+            return b;
+        }
+
+        public static ScreenSaving Parse(byte[] b) { return b[Highest] == 0 ? null : new ScreenSaving { Level = b[Enabled] == 0 ? 0 : b[Level], Max = b[Highest] }; }
+
+        /// <summary>Turns a reading into the change to send. Everything else in it stays as the driver gave it.</summary>
+        public static byte[] Change(byte[] reading, int level)
+        {
+            var b = (byte[])reading.Clone();
+            b[Enabled] = (byte)(level > 0 ? 1 : 0);
+            if (level > 0) b[Level] = (byte)level;
+            Put(b, Method, Backlight);
+            return b;
+        }
+
+        /// <summary>Runs on the first screen that offers panel power saving; gives null when there is none.</summary>
+        static T OnPanel<T>(Func<IntPtr, T> use) where T : class
+        {
+            IntPtr api;
+            var init = new byte[36];
+            Put(init, 0, init.Length); Put(init, 8, 0x10001);
+            try { if (ctlInit(init, out api) != 0) return null; }
+            catch (DllNotFoundException) { return null; }
+            catch (EntryPointNotFoundException) { return null; }
+            try
+            {
+                uint n = 0;
+                if (ctlEnumerateDevices(api, ref n, null) != 0 || n == 0) return null;
+                var devices = new IntPtr[n];
+                if (ctlEnumerateDevices(api, ref n, devices) != 0) return null;
+                foreach (var device in devices)
+                {
+                    uint m = 0;
+                    if (ctlEnumerateDisplayOutputs(device, ref m, null) != 0 || m == 0) continue;
+                    var outputs = new IntPtr[m];
+                    if (ctlEnumerateDisplayOutputs(device, ref m, outputs) != 0) continue;
+                    foreach (var output in outputs)
+                    {
+                        var caps = new byte[12];
+                        Put(caps, 0, caps.Length); caps[4] = 1;
+                        if (ctlGetPowerOptimizationCaps(output, caps) == 0 && (BitConverter.ToInt32(caps, 8) & PowerSaving) != 0) return use(output);
+                    }
+                }
+                return null;
+            }
+            finally { ctlClose(api); }
+        }
+
+        public static ScreenSaving Read() { return OnPanel(o => { var b = Ask(); return ctlGetPowerOptimizationSetting(o, b) == 0 ? Parse(b) : null; }); }
+
+        public static void Set(int level)
+        {
+            string refusal = OnPanel(o =>
+            {
+                var b = Ask();
+                int code = ctlGetPowerOptimizationSetting(o, b);
+                if (code == 0) code = ctlSetPowerOptimizationSetting(o, Change(b, level));
+                return code == 0 ? "" : "Intel's driver refused the change (code " + code.ToString("X") + ").";
+            });
+            if (refusal != "") throw new HardwareException(refusal ?? "The Intel driver offers no screen power saving.");
+        }
     }
 
     class DellHardware : IHardware
@@ -431,6 +602,107 @@ namespace XpsControl
             if (ReadBoost() != on) throw new HardwareException("Windows kept its old CPU boost setting.");
         }
 
+        // ---- Screen ----
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct DisplayMode // Windows' DEVMODEW, as used for screens
+        {
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string Device;
+            public ushort SpecVersion, DriverVersion, Size, Extra; public uint Fields; public int X, Y; public uint Orientation, FixedOutput;
+            public short Color, Duplex, YResolution, TTOption, Collate;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string Form;
+            public ushort LogPixels; public uint Bits, Width, Height, Flags, Hz, IcmMethod, IcmIntent, Media, Dither, Reserved1, Reserved2, PanningWidth, PanningHeight;
+        }
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool EnumDisplaySettingsW(string device, int mode, ref DisplayMode m);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int ChangeDisplaySettingsExW(string device, ref DisplayMode m, IntPtr window, uint flags, IntPtr extra);
+
+        static DisplayMode EmptyMode() { return new DisplayMode { Size = (ushort)Marshal.SizeOf(typeof(DisplayMode)) }; }
+
+        static DisplayMode CurrentMode()
+        {
+            var m = EmptyMode();
+            if (!EnumDisplaySettingsW(null, -1, ref m)) throw new HardwareException("Windows did not report the screen's settings.");
+            return m;
+        }
+
+        public RefreshState ReadRefresh()
+        {
+            var now = CurrentMode();
+            var s = new RefreshState { Current = (int)now.Hz };
+            var m = EmptyMode();
+            for (int i = 0; EnumDisplaySettingsW(null, i, ref m); i++) // bit 2 of Flags is interlaced; 0 and 1 Hz mean "default"
+                if (m.Width == now.Width && m.Height == now.Height && m.Bits == now.Bits && (m.Flags & 2) == 0 && m.Hz > 1 && !s.Rates.Contains((int)m.Hz)) s.Rates.Add((int)m.Hz);
+            using (var k = Registry.LocalMachine.OpenSubKey(Saved)) s.Auto = k != null && (k.GetValue("AutoRefresh") as int? ?? 0) == 1;
+            return s.Rates.Count < 2 ? null : s;
+        }
+
+        public void SetRefresh(int hz)
+        {
+            using (var k = Registry.LocalMachine.CreateSubKey(Saved)) k.SetValue("AutoRefresh", hz == 0 ? 1 : 0);
+            if (hz == 0) ApplyAutoRefresh(); else SetRate(hz);
+        }
+
+        public void ApplyAutoRefresh()
+        {
+            var s = ReadRefresh();
+            if (s == null || !s.Auto) return;
+            int want = RefreshRules.AutoRate(s.Rates, System.Windows.Forms.SystemInformation.PowerStatus.PowerLineStatus == System.Windows.Forms.PowerLineStatus.Online);
+            if (want != s.Current) SetRate(want);
+        }
+
+        static void SetRate(int hz)
+        {
+            const uint Test = 2, Remember = 1;
+            var m = CurrentMode();
+            m.Hz = (uint)hz;
+            m.Fields = 0x80000 | 0x100000 | 0x400000; // width, height, refresh rate
+            int e = ChangeDisplaySettingsExW(null, ref m, IntPtr.Zero, Test, IntPtr.Zero);
+            if (e == 0) e = ChangeDisplaySettingsExW(null, ref m, IntPtr.Zero, Remember, IntPtr.Zero);
+            if (e != 0) throw new HardwareException("Windows refused " + hz + " Hz (code " + e + ").");
+            if (CurrentMode().Hz != hz) throw new HardwareException("The screen kept its old refresh rate.");
+        }
+
+        public ScreenSaving ReadScreenSaving() { return IntelScreen.Read(); }
+
+        public void SetScreenSaving(int level)
+        {
+            IntelScreen.Set(level);
+            var after = IntelScreen.Read();
+            if (after == null || after.Level != level) throw new HardwareException("Intel's driver kept its old screen power saving.");
+        }
+
+        // ---- BIOS menu ----
+
+        /// <summary>Restarts straight into the firmware menu. It changes no BIOS setting.</summary>
+        public void RestartToBios()
+        {
+            var start = new System.Diagnostics.ProcessStartInfo(System.IO.Path.Combine(Environment.SystemDirectory, "shutdown.exe"), "/r /fw /t 3")
+            { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true };
+            using (var p = System.Diagnostics.Process.Start(start))
+            {
+                string said = p.StandardError.ReadToEnd().Trim();
+                p.WaitForExit();
+                if (p.ExitCode != 0) throw new HardwareException("Windows could not open the BIOS menu. " + said);
+            }
+        }
+
+        // ---- Dell Optimizer's own command-line tool (reads only) ----
+
+        static string DellTool(string setting)
+        {
+            string exe = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"Dell\DellOptimizer\do-cli.exe");
+            if (!System.IO.File.Exists(exe)) return "not installed";
+            var start = new System.Diagnostics.ProcessStartInfo(exe, "/get -name=" + setting) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true };
+            using (var p = System.Diagnostics.Process.Start(start))
+            {
+                var text = p.StandardOutput.ReadToEndAsync();
+                if (text.Wait(20000)) return DellAnswer.Read(text.Result);
+                p.Kill();
+                return "no answer in 20 seconds";
+            }
+        }
+
         // ---- Readings ----
 
         public string ReadLive()
@@ -529,7 +801,7 @@ namespace XpsControl
 
         public string Report()
         {
-            var sb = new StringBuilder("XPS Control 0.2.0 report (no serial numbers)\r\n");
+            var sb = new StringBuilder("XPS Control 0.3.0 report (no serial numbers)\r\n");
             Action<string, Func<string>> Try = (title, read) =>
             {
                 string v;
@@ -571,6 +843,12 @@ namespace XpsControl
                 });
                 return tokens.Count + " tokens in total; " + string.Join("; ", lines);
             });
+            // The values are what each setting would be compared with, not what is set now.
+            Try("All usable tokens, id@location=value", () => Tokens.List(Tokens.Parse(Get(QueryIfPresent(Wmi, "SELECT * FROM MSSmBios_RawSMBiosTables").FirstOrDefault(), "SMBiosData") as byte[])));
+            Try("Screen refresh rate", () => { var s = ReadRefresh(); return s == null ? "one rate only" : s.Current + " Hz of " + string.Join(", ", s.Rates.OrderBy(r => r)) + (s.Auto ? ", auto" : ""); });
+            Try("Intel screen power saving on battery", () => { var s = ReadScreenSaving(); return s == null ? "not present" : "level " + s.Level + " of " + s.Max; });
+            foreach (string name in new[] { "ThermalMode", "ChargingMode" })
+                Try("Dell Optimizer, " + name, () => DellTool("SystemPowerConfiguration." + name));
             foreach (string name in new[] { "BFn", "DDVWmiMethodFunction", "AWCCWmiMethodFunction" })
                 Try("Class " + name, () => QueryIfPresent(Wmi, "SELECT * FROM " + name).Count + " instance(s)");
             Try("BIOS settings", () => QueryIfPresent(Attributes, "SELECT AttributeName FROM EnumerationAttribute").Count + " list settings, " +
@@ -685,6 +963,14 @@ namespace XpsControl
         public DellSoftware ReadDellSoftware() { return new DellSoftware { Services = 4, Running = paused ? 0 : 4, Programs = paused ? 3 : 17, Megabytes = paused ? 402 : 2251, Paused = paused }; }
         public void PauseDellSoftware() { Wait(); paused = true; }
         public void RestoreDellSoftware() { Wait(); paused = false; }
+        readonly RefreshState screen = new RefreshState { Current = 60, Rates = new List<int> { 30, 48, 60, 75, 100, 120 } };
+        int saving = 3;
+        public RefreshState ReadRefresh() { return new RefreshState { Current = screen.Current, Auto = screen.Auto, Rates = screen.Rates }; }
+        public void SetRefresh(int hz) { Wait(); screen.Auto = hz == 0; if (hz == 0) ApplyAutoRefresh(); else screen.Current = hz; }
+        public void ApplyAutoRefresh() { if (screen.Auto) screen.Current = RefreshRules.AutoRate(screen.Rates, false); }
+        public ScreenSaving ReadScreenSaving() { return new ScreenSaving { Level = saving, Max = 3 }; }
+        public void SetScreenSaving(int level) { Wait(); saving = level; }
+        public void RestartToBios() { throw new HardwareException("Demo mode: nothing was restarted."); }
         public string Report() { return "Demo mode: no hardware was read.\r\n"; }
     }
 }
