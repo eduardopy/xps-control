@@ -32,8 +32,27 @@ namespace XpsControl
     /// <summary>Intel's power saving for the built-in screen while on battery. Level 0 is off.</summary>
     class ScreenSaving { public int Level, Max; }
 
+    /// <summary>How Windows treats color on the built-in screen. Limited: Windows is holding the choice back for now.</summary>
+    class ColorState { public string Mode; public bool Limited; public List<string> Modes = new List<string>(); }
+
+    /// <summary>Down and Up are link speeds in Mbps, 0 when not connected. Bands: the driver's value, then its label.</summary>
+    class WifiState { public int Index, Down, Up; public string Band; public List<KeyValuePair<string, string>> Bands = new List<KeyValuePair<string, string>>(); }
+
     interface IHardware
     {
+        bool PluggedIn { get; }
+        int? ReadSpeedLimit();              // MHz, 0 is no limit; null: Windows does not offer the setting
+        void SetSpeedLimit(int mhz);
+        bool? ReadAutoBrightness();         // null: no light sensor
+        void SetAutoBrightness(bool on);
+        ColorState ReadColor();             // null: the screen or this Windows version offers no choice
+        void SetColor(string mode);
+        WifiState ReadWifi();               // null: no Wi-Fi card
+        void SetWifiBand(string value);
+        bool ReadAutostart();
+        void SetAutostart(bool on);
+        string GetOption(string name);      // this app's own choices; null: not set
+        void SetOption(string name, string value);
         RefreshState ReadRefresh();         // null: the screen has only one rate
         void SetRefresh(int hz);            // 0 turns on Auto
         void ApplyAutoRefresh();            // does nothing unless Auto is on
@@ -211,19 +230,24 @@ namespace XpsControl
 
     enum ScreenRate { Keep, Everyday, Highest }
 
-    class ModeState { public Guid Power; public bool? Boost; public RefreshState Screen; }
+    class ModeState { public Guid Power; public bool? Boost; public int? Limit; public RefreshState Screen; }
 
     /// <summary>One-click modes: a power mode, CPU boost and refresh rate that belong together.</summary>
     class Profile
     {
-        public string Name, Note; public Guid Power; public bool Boost; public ScreenRate Screen;
+        public string Name, Note; public Guid Power; public bool Boost; public int Limit; public ScreenRate Screen;
 
         public static readonly Profile[] All =
         {
-            new Profile { Name = "Quiet", Note = "Windows efficiency mode, CPU boost off", Power = PowerModes.Efficiency, Boost = false, Screen = ScreenRate.Everyday },
+            new Profile { Name = "Quiet", Note = "Windows efficiency mode, CPU boost off, CPU held to 2 GHz", Power = PowerModes.Efficiency, Boost = false, Limit = 2000, Screen = ScreenRate.Everyday },
             new Profile { Name = "Balanced", Note = "Windows balanced mode, CPU boost on", Power = PowerModes.Balanced, Boost = true, Screen = ScreenRate.Keep },
             new Profile { Name = "Turbo", Note = "Windows performance mode, CPU boost on", Power = PowerModes.Performance, Boost = true, Screen = ScreenRate.Highest }
         };
+
+        public static Profile Named(string name) { return All.FirstOrDefault(p => p.Name == name); }
+
+        /// <summary>The next mode for the keyboard shortcut. Any other mix of settings goes to Balanced first.</summary>
+        public static Profile After(Profile now) { return now == null ? Named("Balanced") : All[(Array.IndexOf(All, now) + 1) % All.Length]; }
 
         /// <summary>The rate this mode sets; null when it leaves the screen alone. Auto refresh always wins.</summary>
         public int? RateFor(RefreshState s)
@@ -232,12 +256,12 @@ namespace XpsControl
             return Screen == ScreenRate.Highest ? s.Rates.Max() : RefreshRules.Everyday(s.Rates);
         }
 
-        public static ModeState Read(IHardware hw) { return new ModeState { Power = hw.ReadPowerMode(), Boost = hw.ReadBoost(), Screen = hw.ReadRefresh() }; }
+        public static ModeState Read(IHardware hw) { return new ModeState { Power = hw.ReadPowerMode(), Boost = hw.ReadBoost(), Limit = hw.ReadSpeedLimit(), Screen = hw.ReadRefresh() }; }
 
         /// <summary>The mode the laptop is in now; null for any other mix of settings.</summary>
         public static Profile Match(ModeState s)
         {
-            return All.FirstOrDefault(p => p.Power == s.Power && (s.Boost == null || s.Boost == p.Boost) && (p.RateFor(s.Screen) == null || p.RateFor(s.Screen) == s.Screen.Current));
+            return All.FirstOrDefault(p => p.Power == s.Power && (s.Boost == null || s.Boost == p.Boost) && (s.Limit == null || s.Limit == p.Limit) && (p.RateFor(s.Screen) == null || p.RateFor(s.Screen) == s.Screen.Current));
         }
 
         /// <summary>Tries every part, so that one refusal does not stop the others, then names what failed.</summary>
@@ -247,8 +271,162 @@ namespace XpsControl
             Action<Action> Try = step => { try { step(); } catch (Exception e) { problems.Add(e.Message); } };
             Try(() => hw.SetPowerMode(Power));
             Try(() => { if (hw.ReadBoost() != null) hw.SetBoost(Boost); });
+            Try(() => { if (hw.ReadSpeedLimit() != null) hw.SetSpeedLimit(Limit); });
             Try(() => { int? hz = RateFor(hw.ReadRefresh()); if (hz != null) hw.SetRefresh(hz.Value); });
             if (problems.Count > 0) throw new HardwareException(Name + " mode is only partly set. " + string.Join(" ", problems));
+        }
+    }
+
+    /// <summary>Tells the owner once per charge that the battery has reached the level.</summary>
+    class ChargeAlert
+    {
+        public const int Level = 80;
+        bool told;
+        public bool Due(int percent, bool pluggedIn)
+        {
+            if (!pluggedIn || percent < Level - 5) { told = false; return false; }
+            if (percent < Level || told) return false;
+            told = true;
+            return true;
+        }
+    }
+
+    static class WifiBands
+    {
+        /// <summary>The driver's choices worth a button. Preferring 2.4 GHz, or 6 GHz alone, is left out.</summary>
+        public static List<KeyValuePair<string, string>> Choices(string[] names, string[] values)
+        {
+            var found = new List<KeyValuePair<string, string>>();
+            for (int i = 0; names != null && values != null && i < Math.Min(names.Length, values.Length); i++)
+            {
+                string n = names[i].Replace(" ", "");
+                string label = n.IndexOf("NoPreference", StringComparison.OrdinalIgnoreCase) >= 0 ? "Any band"
+                    : n.Contains("2.4GHz") || !n.Contains("5GHz") ? null : n.Contains("6GHz") ? "5 + 6 GHz" : "5 GHz";
+                if (label != null && values[i].Length > 0 && values[i].All(char.IsDigit)) found.Add(new KeyValuePair<string, string>(values[i], label));
+            }
+            return found;
+        }
+
+        public static string Describe(WifiState s)
+        {
+            if (s.Down == 0) return "Not connected.";
+            return "Linked at " + s.Down + " Mbps down, " + s.Up + " up." + (s.Down < 300 ? " That is low, and usually means the 2.4 GHz band." : "");
+        }
+    }
+
+    /// <summary>
+    /// Starting with Windows. The app runs as admin, so only a copy in Program Files is ever started this way: a copy in
+    /// Downloads could be swapped by any program, which would then gain admin rights.
+    /// </summary>
+    static class Autostart
+    {
+        public const string Task = "XPS Control";
+        public static string Folder { get { return System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), Task); } }
+
+        /// <summary>Windows' own default would skip the task on battery and stop it after three days.</summary>
+        public static string Xml(string user, string exe)
+        {
+            return "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">" +
+                "<Triggers><LogonTrigger><Enabled>true</Enabled><UserId>" + user + "</UserId></LogonTrigger></Triggers>" +
+                "<Principals><Principal id=\"Owner\"><UserId>" + user + "</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>" +
+                "<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>" +
+                "<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Enabled>true</Enabled></Settings>" +
+                "<Actions Context=\"Owner\"><Exec><Command>" + System.Security.SecurityElement.Escape(exe) + "</Command><Arguments>--tray</Arguments></Exec></Actions></Task>";
+        }
+    }
+
+    /// <summary>
+    /// Color handling of the built-in screen, through DisplayConfigGetDeviceInfo. The numbers 15, 16 and 17 are Windows 11
+    /// 24H2's requests for reading the state, switching HDR, and switching automatic color management.
+    /// </summary>
+    static class ScreenColor
+    {
+        public const string Standard = "Standard", Accurate = "Accurate", Hdr = "HDR";
+        const int Read2 = 15, SetHdr = 16, SetManaged = 17;
+
+        [DllImport("user32.dll")] static extern int GetDisplayConfigBufferSizes(uint flags, out uint paths, out uint modes);
+        [DllImport("user32.dll")] static extern int QueryDisplayConfig(uint flags, ref uint paths, byte[] path, ref uint modes, byte[] mode, IntPtr topology);
+        [DllImport("user32.dll")] static extern int DisplayConfigGetDeviceInfo(byte[] request);
+        [DllImport("user32.dll")] static extern int DisplayConfigSetDeviceInfo(byte[] request);
+
+        /// <summary>Bits of the reply: 0 supported, 3 limited, 4 HDR supported, 5 HDR on, 6 color management supported, 7 on.</summary>
+        public static ColorState Parse(uint v)
+        {
+            Func<int, bool> bit = i => (v >> i & 1) != 0;
+            if (!bit(4) && !bit(6)) return null;
+            var s = new ColorState { Limited = bit(3), Mode = bit(5) ? Hdr : bit(7) ? Accurate : Standard };
+            s.Modes.Add(Standard);
+            if (bit(6)) s.Modes.Add(Accurate);
+            if (bit(4)) s.Modes.Add(Hdr);
+            return s;
+        }
+
+        /// <summary>A request about the built-in screen; null when no built-in screen is on.</summary>
+        static byte[] Request(int type, int size)
+        {
+            const int PathSize = 72, ModeSize = 64, Target = 20, Technology = 36;
+            uint paths, modes;
+            if (GetDisplayConfigBufferSizes(2, out paths, out modes) != 0) return null;
+            var path = new byte[paths * PathSize]; var mode = new byte[modes * ModeSize];
+            if (QueryDisplayConfig(2, ref paths, path, ref modes, mode, IntPtr.Zero) != 0) return null;
+            for (int i = 0; i < paths; i++)
+            {
+                uint wire = BitConverter.ToUInt32(path, i * PathSize + Technology);
+                if (wire != 0x80000000 && wire != 11 && wire != 6) continue; // internal, embedded DisplayPort, LVDS
+                var b = new byte[size];
+                BitConverter.GetBytes(type).CopyTo(b, 0); BitConverter.GetBytes(size).CopyTo(b, 4);
+                Array.Copy(path, i * PathSize + Target, b, 8, 12);
+                return b;
+            }
+            return null;
+        }
+
+        public static ColorState Read()
+        {
+            var b = Request(Read2, 36);
+            return b == null || DisplayConfigGetDeviceInfo(b) != 0 ? null : Parse(BitConverter.ToUInt32(b, 20));
+        }
+
+        static void Switch(int type, bool on)
+        {
+            var b = Request(type, 24);
+            if (b == null) throw new HardwareException("The built-in screen is off.");
+            b[20] = (byte)(on ? 1 : 0);
+            int e = DisplayConfigSetDeviceInfo(b);
+            if (e != 0) throw new HardwareException("Windows refused the color mode (code " + e + ").");
+        }
+
+        public static void Set(string mode)
+        {
+            var now = Read();
+            if (now == null || !now.Modes.Contains(mode)) throw new HardwareException("This screen does not offer that color mode.");
+            if (now.Modes.Contains(Hdr)) Switch(SetHdr, mode == Hdr);
+            if (now.Modes.Contains(Accurate) && mode != Hdr) Switch(SetManaged, mode == Accurate);
+        }
+    }
+
+    /// <summary>Asks Windows' sensor service whether the laptop can measure room light.</summary>
+    static class LightSensor
+    {
+        [ComImport, Guid("BD77DB67-45A8-42DC-8D00-6DCF15F8377A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface ISensorManager
+        {
+            [PreserveSig] int GetSensorsByCategory(ref Guid category, out IntPtr sensors);
+            [PreserveSig] int GetSensorsByType(ref Guid type, out IntPtr sensors);
+        }
+        [ComImport, Guid("77A1C827-FCD2-4689-8915-9D613CC5FA3E")] class SensorManager { }
+
+        public static bool Present()
+        {
+            try
+            {
+                var light = new Guid("97F115C8-599A-4153-8894-D2D12899918A");
+                IntPtr sensors;
+                int e = ((ISensorManager)new SensorManager()).GetSensorsByType(ref light, out sensors);
+                if (sensors != IntPtr.Zero) Marshal.Release(sensors);
+                return e == 0;
+            }
+            catch (COMException) { return false; } // Windows without the sensor service
         }
     }
 
@@ -567,9 +745,156 @@ namespace XpsControl
         /// <summary>Boost modes for plugged in and on battery; null when Windows does not have the setting. 0 is off.</summary>
         static Tuple<uint, uint> BoostModes(Guid scheme)
         {
-            Guid g = Processor, b = BoostMode; uint ac, dc;
-            if (PowerReadACValueIndex(IntPtr.Zero, ref scheme, ref g, ref b, out ac) != 0 || PowerReadDCValueIndex(IntPtr.Zero, ref scheme, ref g, ref b, out dc) != 0) return null;
+            return ReadPlan(scheme, Processor, BoostMode);
+        }
+
+        /// <summary>A power plan setting, plugged in and on battery; null when Windows does not have it.</summary>
+        static Tuple<uint, uint> ReadPlan(Guid scheme, Guid group, Guid setting)
+        {
+            uint ac, dc;
+            if (PowerReadACValueIndex(IntPtr.Zero, ref scheme, ref group, ref setting, out ac) != 0 || PowerReadDCValueIndex(IntPtr.Zero, ref scheme, ref group, ref setting, out dc) != 0) return null;
             return Tuple.Create(ac, dc);
+        }
+
+        /// <summary>The value in use now, which depends on the charger.</summary>
+        uint? PlanValue(Guid group, Guid setting)
+        {
+            var v = ReadPlan(ActiveScheme(), group, setting);
+            return v == null ? (uint?)null : PluggedIn ? v.Item1 : v.Item2;
+        }
+
+        /// <summary>Writes one value for both plugged in and battery.</summary>
+        static void WritePlan(Guid group, Guid setting, uint value, string what)
+        {
+            Guid scheme = ActiveScheme();
+            uint e = PowerWriteACValueIndex(IntPtr.Zero, ref scheme, ref group, ref setting, value);
+            if (e == 0) e = PowerWriteDCValueIndex(IntPtr.Zero, ref scheme, ref group, ref setting, value);
+            if (e == 0) e = PowerSetActiveScheme(IntPtr.Zero, ref scheme); // makes Windows use the new value now
+            if (e != 0) throw new HardwareException("Windows refused the " + what + " (code " + e + ").");
+        }
+
+        public bool PluggedIn { get { return System.Windows.Forms.SystemInformation.PowerStatus.PowerLineStatus == System.Windows.Forms.PowerLineStatus.Online; } }
+
+        // ---- CPU speed limit. Laptops with two kinds of cores have a second copy of the setting. ----
+
+        static readonly Guid SpeedLimit = new Guid("75b0ae3f-bce0-45a7-8c89-c9611c25e100"), SpeedLimit2 = new Guid("75b0ae3f-bce0-45a7-8c89-c9611c25e101");
+
+        public int? ReadSpeedLimit() { return (int?)PlanValue(Processor, SpeedLimit); }
+
+        public void SetSpeedLimit(int mhz)
+        {
+            WritePlan(Processor, SpeedLimit, (uint)mhz, "CPU speed limit");
+            if (PlanValue(Processor, SpeedLimit2) != null) WritePlan(Processor, SpeedLimit2, (uint)mhz, "CPU speed limit");
+            if (ReadSpeedLimit() != mhz) throw new HardwareException("Windows kept its old CPU speed limit.");
+        }
+
+        // ---- Automatic brightness ----
+
+        static readonly Guid Display = new Guid("7516b95f-f776-4464-8c53-06167f40cc99"), AdaptiveBrightness = new Guid("fbd9aa66-9553-4097-ba44-ed6e9d65eab8");
+        readonly Lazy<bool> lightSensor = new Lazy<bool>(LightSensor.Present);
+
+        public bool? ReadAutoBrightness()
+        {
+            uint? v = lightSensor.Value ? PlanValue(Display, AdaptiveBrightness) : null;
+            return v == null ? (bool?)null : v != 0;
+        }
+
+        public void SetAutoBrightness(bool on)
+        {
+            WritePlan(Display, AdaptiveBrightness, on ? 1u : 0u, "brightness setting");
+            if (ReadAutoBrightness() != on) throw new HardwareException("Windows kept its old brightness setting.");
+        }
+
+        // ---- Color ----
+
+        public ColorState ReadColor() { return ScreenColor.Read(); }
+
+        public void SetColor(string mode)
+        {
+            ScreenColor.Set(mode);
+            System.Threading.Thread.Sleep(1000); // the screen blanks briefly while Windows switches
+            var after = ScreenColor.Read();
+            if (after == null || after.Mode != mode) throw new HardwareException("Windows kept its old color mode." + (after != null && after.Limited ? " It may only allow this while plugged in." : ""));
+        }
+
+        // ---- Wi-Fi ----
+
+        const string Net = @"root\StandardCimv2";
+
+        public WifiState ReadWifi()
+        {
+            Func<ManagementObject, int> link = c => Convert.ToInt32(c["MediaConnectState"]); // 1 connected, 2 not, 0 unknown
+            var card = QueryIfPresent(Net, "SELECT InterfaceIndex, Name, MediaConnectState, ReceiveLinkSpeed, TransmitLinkSpeed FROM MSFT_NetAdapter WHERE NdisPhysicalMedium=9 AND Hidden=FALSE")
+                .OrderBy(c => link(c) == 0 ? 3 : link(c)).FirstOrDefault();
+            if (card == null) return null;
+            var s = new WifiState { Index = Convert.ToInt32(card["InterfaceIndex"]) };
+            if (link(card) == 1) { s.Down = (int)(Convert.ToUInt64(card["ReceiveLinkSpeed"]) / 1000000); s.Up = (int)(Convert.ToUInt64(card["TransmitLinkSpeed"]) / 1000000); }
+            var band = QueryIfPresent(Net, "SELECT Name, RegistryValue, ValidDisplayValues, ValidRegistryValues FROM MSFT_NetAdapterAdvancedPropertySettingData WHERE RegistryKeyword='RoamingPreferredBandType'")
+                .FirstOrDefault(p => (string)p["Name"] == (string)card["Name"]);
+            if (band == null) return s;
+            s.Band = ((string[])band["RegistryValue"] ?? new string[0]).FirstOrDefault();
+            s.Bands = WifiBands.Choices((string[])band["ValidDisplayValues"], (string[])band["ValidRegistryValues"]);
+            return s;
+        }
+
+        public void SetWifiBand(string value)
+        {
+            var before = ReadWifi();
+            if (before == null || !before.Bands.Any(b => b.Key == value)) throw new HardwareException("This Wi-Fi card does not offer that band.");
+            string said; // the index and value are numbers, so nothing here needs quoting
+            int e = Tool(@"WindowsPowerShell\v1.0\powershell.exe", "-NoProfile -NonInteractive -Command \"$ErrorActionPreference='Stop'; $n=(Get-NetAdapter -InterfaceIndex " + before.Index +
+                ").Name; Set-NetAdapterAdvancedProperty -Name $n -RegistryKeyword RoamingPreferredBandType -RegistryValue " + value + "\"", out said);
+            if (e != 0) throw new HardwareException("Windows refused the Wi-Fi band. " + said);
+            WifiState after = null; // changing the band restarts the card
+            for (int i = 0; i < 20 && (after == null || after.Band != value || (before.Down > 0 && after.Down == 0)); i++) { System.Threading.Thread.Sleep(1000); after = ReadWifi(); }
+            if (after == null || after.Band != value) throw new HardwareException("The Wi-Fi card kept its old band.");
+            if (before.Down > 0 && after.Down == 0) throw new HardwareException("The band is set, but Wi-Fi has not reconnected yet.");
+        }
+
+        // ---- This app's own choices, and starting with Windows ----
+
+        public string GetOption(string name) { using (var k = Registry.LocalMachine.OpenSubKey(Saved)) return k == null ? null : k.GetValue(name) as string; }
+
+        public void SetOption(string name, string value)
+        {
+            using (var k = Registry.LocalMachine.CreateSubKey(Saved))
+                if (value == null) k.DeleteValue(name, false); else k.SetValue(name, value);
+        }
+
+        public bool ReadAutostart() { string said; return Tool("schtasks.exe", "/query /tn \"" + Autostart.Task + "\"", out said) == 0; }
+
+        public void SetAutostart(bool on)
+        {
+            string said;
+            if (!on)
+            {
+                if (ReadAutostart() && Tool("schtasks.exe", "/delete /f /tn \"" + Autostart.Task + "\"", out said) != 0) throw new HardwareException("Windows refused to remove the startup task. " + said);
+                return;
+            }
+            string me = System.Reflection.Assembly.GetEntryAssembly().Location, exe = System.IO.Path.Combine(Autostart.Folder, "XpsControl.exe"), xml = System.IO.Path.Combine(Autostart.Folder, "task.xml");
+            System.IO.Directory.CreateDirectory(Autostart.Folder);
+            if (!string.Equals(me, exe, StringComparison.OrdinalIgnoreCase)) System.IO.File.Copy(me, exe, true);
+            // Written here rather than in a temp folder, so that no other program can change it before Windows reads it.
+            System.IO.File.WriteAllText(xml, Autostart.Xml(System.Security.Principal.WindowsIdentity.GetCurrent().User.Value, exe), Encoding.Unicode);
+            int e = Tool("schtasks.exe", "/create /f /tn \"" + Autostart.Task + "\" /xml \"" + xml + "\"", out said);
+            System.IO.File.Delete(xml);
+            if (e != 0 || !ReadAutostart()) throw new HardwareException("Windows refused the startup task. " + said);
+        }
+
+        /// <summary>Runs one of Windows' own tools, always from System32, and collects what it says.</summary>
+        static int Tool(string file, string arguments, out string said)
+        {
+            var start = new System.Diagnostics.ProcessStartInfo(System.IO.Path.Combine(Environment.SystemDirectory, file), arguments)
+            { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
+            start.EnvironmentVariables["PSModulePath"] = System.IO.Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\Modules"); // Windows' own modules only
+            using (var p = System.Diagnostics.Process.Start(start))
+            {
+                var text = p.StandardOutput.ReadToEndAsync();
+                string error = p.StandardError.ReadToEnd();
+                p.WaitForExit();
+                said = (error.Trim() + " " + text.Result.Trim()).Trim();
+                return p.ExitCode;
+            }
         }
 
         public bool? ReadBoost()
@@ -647,7 +972,7 @@ namespace XpsControl
         {
             var s = ReadRefresh();
             if (s == null || !s.Auto) return;
-            int want = RefreshRules.AutoRate(s.Rates, System.Windows.Forms.SystemInformation.PowerStatus.PowerLineStatus == System.Windows.Forms.PowerLineStatus.Online);
+            int want = RefreshRules.AutoRate(s.Rates, PluggedIn);
             if (want != s.Current) SetRate(want);
         }
 
@@ -677,14 +1002,8 @@ namespace XpsControl
         /// <summary>Restarts straight into the firmware menu. It changes no BIOS setting.</summary>
         public void RestartToBios()
         {
-            var start = new System.Diagnostics.ProcessStartInfo(System.IO.Path.Combine(Environment.SystemDirectory, "shutdown.exe"), "/r /fw /t 3")
-            { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true };
-            using (var p = System.Diagnostics.Process.Start(start))
-            {
-                string said = p.StandardError.ReadToEnd().Trim();
-                p.WaitForExit();
-                if (p.ExitCode != 0) throw new HardwareException("Windows could not open the BIOS menu. " + said);
-            }
+            string said;
+            if (Tool("shutdown.exe", "/r /fw /t 3", out said) != 0) throw new HardwareException("Windows could not open the BIOS menu. " + said);
         }
 
         // ---- Dell Optimizer's own command-line tool (reads only) ----
@@ -801,7 +1120,7 @@ namespace XpsControl
 
         public string Report()
         {
-            var sb = new StringBuilder("XPS Control 0.3.0 report (no serial numbers)\r\n");
+            var sb = new StringBuilder("XPS Control 0.4.0 report (no serial numbers)\r\n");
             Action<string, Func<string>> Try = (title, read) =>
             {
                 string v;
@@ -847,6 +1166,10 @@ namespace XpsControl
             Try("All usable tokens, id@location=value", () => Tokens.List(Tokens.Parse(Get(QueryIfPresent(Wmi, "SELECT * FROM MSSmBios_RawSMBiosTables").FirstOrDefault(), "SMBiosData") as byte[])));
             Try("Screen refresh rate", () => { var s = ReadRefresh(); return s == null ? "one rate only" : s.Current + " Hz of " + string.Join(", ", s.Rates.OrderBy(r => r)) + (s.Auto ? ", auto" : ""); });
             Try("Intel screen power saving on battery", () => { var s = ReadScreenSaving(); return s == null ? "not present" : "level " + s.Level + " of " + s.Max; });
+            Try("CPU speed limit", () => { var v = ReadSpeedLimit(); return v == null ? "not present" : v == 0 ? "none" : v + " MHz"; });
+            Try("Automatic brightness", () => { var v = ReadAutoBrightness(); return v == null ? "no light sensor" : v.Value ? "on" : "off"; });
+            Try("Color", () => { var s = ReadColor(); return s == null ? "no choice" : s.Mode + " of " + string.Join(", ", s.Modes) + (s.Limited ? ", limited by Windows now" : ""); });
+            Try("Wi-Fi", () => { var s = ReadWifi(); return s == null ? "no card" : s.Down + " down, " + s.Up + " up; band setting " + (s.Band ?? "none") + " of " + string.Join(", ", s.Bands.Select(b => b.Key + "=" + b.Value)); });
             foreach (string name in new[] { "ThermalMode", "ChargingMode" })
                 Try("Dell Optimizer, " + name, () => DellTool("SystemPowerConfiguration." + name));
             foreach (string name in new[] { "BFn", "DDVWmiMethodFunction", "AWCCWmiMethodFunction" })
@@ -967,7 +1290,22 @@ namespace XpsControl
         int saving = 3;
         public RefreshState ReadRefresh() { return new RefreshState { Current = screen.Current, Auto = screen.Auto, Rates = screen.Rates }; }
         public void SetRefresh(int hz) { Wait(); screen.Auto = hz == 0; if (hz == 0) ApplyAutoRefresh(); else screen.Current = hz; }
-        public void ApplyAutoRefresh() { if (screen.Auto) screen.Current = RefreshRules.AutoRate(screen.Rates, false); }
+        public void ApplyAutoRefresh() { if (screen.Auto) screen.Current = RefreshRules.AutoRate(screen.Rates, PluggedIn); }
+        int limit; bool autoBrightness = true, autostart; string color = ScreenColor.Standard, band = "0";
+        readonly Dictionary<string, string> options = new Dictionary<string, string>();
+        public bool PluggedIn { get { return false; } }
+        public int? ReadSpeedLimit() { return limit; }
+        public void SetSpeedLimit(int mhz) { Wait(); limit = mhz; }
+        public bool? ReadAutoBrightness() { return autoBrightness; }
+        public void SetAutoBrightness(bool on) { Wait(); autoBrightness = on; }
+        public ColorState ReadColor() { return new ColorState { Mode = color, Limited = true, Modes = new List<string> { ScreenColor.Standard, ScreenColor.Accurate, ScreenColor.Hdr } }; }
+        public void SetColor(string mode) { Wait(); color = mode; }
+        public WifiState ReadWifi() { return new WifiState { Down = band == "0" ? 244 : 1201, Up = band == "0" ? 122 : 1081, Band = band, Bands = WifiBands.Choices(new[] { "1. No Preference", "3. Prefer 5GHz band", "5. Prefer 5GHz + 6GHz band" }, new[] { "0", "2", "4" }) }; }
+        public void SetWifiBand(string value) { Wait(); band = value; }
+        public bool ReadAutostart() { return autostart; }
+        public void SetAutostart(bool on) { Wait(); autostart = on; }
+        public string GetOption(string name) { string v; return options.TryGetValue(name, out v) ? v : null; }
+        public void SetOption(string name, string value) { if (value == null) options.Remove(name); else options[name] = value; }
         public ScreenSaving ReadScreenSaving() { return new ScreenSaving { Level = saving, Max = 3 }; }
         public void SetScreenSaving(int level) { Wait(); saving = level; }
         public void RestartToBios() { throw new HardwareException("Demo mode: nothing was restarted."); }
