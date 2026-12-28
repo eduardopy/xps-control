@@ -102,6 +102,20 @@ namespace XpsControl
             Check("Intel answer and changes", IntelScreen.Parse(ask).Level == 3 && IntelScreen.Parse(ask).Max == 3 && IntelScreen.Parse(off).Level == 0 && IntelScreen.Parse(low).Level == 1 && ask[27] == 3 && IntelScreen.Parse(new byte[44]) == null);
             Check("Dell tool answers", DellAnswer.Read("0:\r\n   Name: Telemetry.State\r\n   Value: False\r\n   SupportedValues: [ True, False ]\r\n   IsReadOnly: False\r\n\r\nProgram exited with return code: 0") == "False [ True, False ]" &&
                 DellAnswer.Read("An unexpected error occurred.\r\nAccess to internal settings property \"ThermalMode\" is denied\r\n\r\nProgram exited with return code: 1") == "An unexpected error occurred. Access to internal settings property \"ThermalMode\" is denied" && DellAnswer.Read(null) == "no answer");
+            var screenOff = PlanSetting.All.First(s => s.Title.StartsWith("Turn off"));
+            Check("power choices keep an unusual value", string.Join(" ", screenOff.Choices(240, 180).Select(c => c.Value)) == "1 3 4 5 10 15 30 Never" && string.Join(" ", screenOff.Choices(7200, 90).Select(c => c.Value)) == "1 90 s 3 5 10 15 30 120 Never" && PlanSetting.Cooling.Name(0) == "Slow down first" && PlanSetting.Cooling.Name(9) == "9");
+            Check("power settings are all different", PlanSetting.All.Select(s => s.Id).Distinct().Count() == PlanSetting.All.Length);
+            var pad = TouchpadState.Empty(); // as the DX13260 answers
+            new uint[] { 1, 5, 0, 0x19, 0x1BF, 2, 10, 50, 50 }.SelectMany(BitConverter.GetBytes).ToArray().CopyTo(pad, 0);
+            var touch = new TouchpadState((byte[])pad.Clone());
+            Check("touchpad reading", touch.Tap && !touch.Reversed && touch.WithMouse && touch.Speed == 10);
+            touch.Tap = false; touch.Reversed = true; touch.Speed = 99;
+            bool rest = Enumerable.Range(0, 44).Where(i => i < 16 || (i > 19 && i < 24) || i > 27).All(i => pad[i] == touch.Raw[i]);
+            Check("touchpad change leaves the rest alone", BitConverter.ToInt32(touch.Raw, 16) == 0x3BB && touch.Speed == 20 && rest);
+            var kept = Enumerable.Range(0, Suggestions.Count).Select(i => i == 1 ? (int?)null : i % 2).ToList();
+            Check("suggestions round trip", Suggestions.Parse(Suggestions.Write(kept)).SequenceEqual(kept) && Suggestions.Shown(kept) && Suggestions.Shown(new int?[] { 0, null }) && !Suggestions.Shown(new int?[] { 0, 0 }));
+            Check("damaged suggestions ignored", Suggestions.Parse(null) == null && Suggestions.Parse("1|0") == null && Suggestions.Parse(string.Join("|", Enumerable.Repeat("x", Suggestions.Count))) == null);
+            Check("frame limits", string.Join(" ", new GameState { Min = 30, Max = 300, Limit = 75 }.Limits()) == "0 30 60 75 90 120" && string.Join(" ", new GameState { Min = 40, Max = 100 }.Limits()) == "0 60 90");
             // Walk every limit to every other, checking each intermediate state Dell would see.
             bool legal = true;
             for (int from = 55; from <= 100; from++)

@@ -12,7 +12,7 @@ using Microsoft.Win32;
 
 namespace XpsControl
 {
-    static class App { public const string Version = "0.5.1"; }
+    static class App { public const string Version = "0.6.0"; }
 
     /// <summary>A failure whose message is fit to show to the user.</summary>
     class HardwareException : Exception { public HardwareException(string m) : base(m) { } }
@@ -46,13 +46,13 @@ namespace XpsControl
     /// <summary>One set of live figures; null where the laptop does not say. Watts are below 0 while the battery drains.</summary>
     class LiveState
     {
-        public double? Cpu, Ghz, Gpu, Temperature, Watts, Memory, MemoryTotal, Mbps;
+        public double? Cpu, Ghz, Gpu, Temperature, Watts, Memory, MemoryTotal, Mbps, Fan;
 
         public override string ToString()
         {
             Func<string, double?, string, string> f = (name, v, unit) => name + " " + (v == null ? "none" : v.Value.ToString("0.0", CultureInfo.InvariantCulture) + unit);
             return string.Join("; ", f("CPU", Cpu, "%"), f("at", Ghz, " GHz"), f("graphics", Gpu, "%"), f("warmest", Temperature, " C"), f("battery", Watts, " W"),
-                f("memory", Memory, " GB"), f("of", MemoryTotal, " GB"), f("network", Mbps, " Mbps"));
+                f("memory", Memory, " GB"), f("of", MemoryTotal, " GB"), f("network", Mbps, " Mbps"), f("fan", Fan, " rpm"));
         }
     }
 
@@ -77,6 +77,19 @@ namespace XpsControl
         ScreenSaving ReadScreenSaving();    // null: no Intel driver, or the screen has no such control
         void SetScreenSaving(int level);
         void RestartToBios();
+        uint? ReadPlanSetting(PlanSetting s, bool pluggedIn); // null: Windows does not have the setting
+        void SetPlanSetting(PlanSetting s, bool pluggedIn, uint value);
+        List<KeyValuePair<PresenceSwitch, bool>> ReadPresence(); // null: no presence sensor
+        void SetPresence(PresenceSwitch s, bool on);
+        TouchpadState ReadTouchpad();       // null: no precision touchpad
+        void SetTouchpad(Action<TouchpadState> change);
+        bool? ReadSuggestions();            // null: the app runs as somebody else
+        void SetSuggestions(bool shown);
+        bool? ReadContrast();               // null: no Intel driver, or the screen has no such control
+        void SetContrast(bool on);
+        GameState ReadGames();              // null: Intel's driver offers nothing for games
+        void SetFrameLimit(int fps);        // 0 turns it off
+        void SetLowLatency(bool on);
         string Model { get; }
         ThermalState ReadThermal();         // null: the laptop has no such control
         void SetThermal(Thermal mode);
@@ -587,8 +600,8 @@ namespace XpsControl
     }
 
     /// <summary>
-    /// Intel's Graphics Control Library, which comes with the graphics driver. Only the panel power saving on battery is
-    /// used. The byte offsets follow the public structure ctl_power_optimization_settings_t, version 1.
+    /// Intel's Graphics Control Library, which comes with the graphics driver. Used for the panel power saving on battery,
+    /// the contrast boost in bright light, and two settings for games. The byte offsets follow Intel's public header, igcl_api.h.
     /// </summary>
     static class IntelScreen
     {
@@ -602,9 +615,13 @@ namespace XpsControl
         [DefaultDllImportSearchPaths(System32)] [DllImport(Dll, CallingConvention = C)] static extern int ctlGetPowerOptimizationCaps(IntPtr output, byte[] caps);
         [DefaultDllImportSearchPaths(System32)] [DllImport(Dll, CallingConvention = C)] static extern int ctlGetPowerOptimizationSetting(IntPtr output, byte[] settings);
         [DefaultDllImportSearchPaths(System32)] [DllImport(Dll, CallingConvention = C)] static extern int ctlSetPowerOptimizationSetting(IntPtr output, byte[] settings);
+        [DefaultDllImportSearchPaths(System32)] [DllImport(Dll, CallingConvention = C)] static extern int ctlGetLACEConfig(IntPtr output, byte[] config);
+        [DefaultDllImportSearchPaths(System32)] [DllImport(Dll, CallingConvention = C)] static extern int ctlSetLACEConfig(IntPtr output, byte[] config);
+        [DefaultDllImportSearchPaths(System32)] [DllImport(Dll, CallingConvention = C)] static extern int ctlGetSupported3DCapabilities(IntPtr device, byte[] caps);
+        [DefaultDllImportSearchPaths(System32)] [DllImport(Dll, CallingConvention = C)] static extern int ctlGetSet3DFeature(IntPtr device, byte[] feature);
 
         const int Size = 44, Feature = 12, Enabled = 16, Detail = 20, DetailSize = 16, Highest = 26, Level = 27, Method = 32, Source = 40;
-        const int PowerSaving = 4, Backlight = 1, OnBattery = 1;
+        const int PowerSaving = 4, Contrast = 16, Backlight = 1, OnBattery = 1;
 
         static void Put(byte[] b, int at, int value) { BitConverter.GetBytes(value).CopyTo(b, at); }
 
@@ -628,8 +645,19 @@ namespace XpsControl
             return b;
         }
 
-        /// <summary>Runs on the first screen that offers panel power saving; gives null when there is none.</summary>
-        static T OnPanel<T>(Func<IntPtr, T> use) where T : class
+        /// <summary>Runs on the first screen that has the feature; gives null when there is none.</summary>
+        static T OnPanel<T>(int feature, Func<IntPtr, T> use) where T : class
+        {
+            return Each((device, output) =>
+            {
+                var caps = new byte[12];
+                Put(caps, 0, caps.Length); caps[4] = 1;
+                return ctlGetPowerOptimizationCaps(output, caps) == 0 && (BitConverter.ToInt32(caps, 8) & feature) != 0 ? use(output) : null;
+            });
+        }
+
+        /// <summary>Tries every graphics device and screen until one gives an answer.</summary>
+        static T Each<T>(Func<IntPtr, IntPtr, T> use) where T : class
         {
             IntPtr api;
             var init = new byte[36];
@@ -651,9 +679,8 @@ namespace XpsControl
                     if (ctlEnumerateDisplayOutputs(device, ref m, outputs) != 0) continue;
                     foreach (var output in outputs)
                     {
-                        var caps = new byte[12];
-                        Put(caps, 0, caps.Length); caps[4] = 1;
-                        if (ctlGetPowerOptimizationCaps(output, caps) == 0 && (BitConverter.ToInt32(caps, 8) & PowerSaving) != 0) return use(output);
+                        T answer = use(device, output);
+                        if (answer != null) return answer;
                     }
                 }
                 return null;
@@ -661,19 +688,156 @@ namespace XpsControl
             finally { ctlClose(api); }
         }
 
-        public static ScreenSaving Read() { return OnPanel(o => { var b = Ask(); return ctlGetPowerOptimizationSetting(o, b) == 0 ? Parse(b) : null; }); }
+        public static ScreenSaving Read() { return OnPanel(PowerSaving, o => { var b = Ask(); return ctlGetPowerOptimizationSetting(o, b) == 0 ? Parse(b) : null; }); }
 
         public static void Set(int level)
         {
-            string refusal = OnPanel(o =>
+            string refusal = OnPanel(PowerSaving, o =>
             {
                 var b = Ask();
                 int code = ctlGetPowerOptimizationSetting(o, b);
                 if (code == 0) code = ctlSetPowerOptimizationSetting(o, Change(b, level));
                 return code == 0 ? "" : "Intel's driver refused the change (code " + code.ToString("X") + ").";
             });
-            if (refusal != "") throw new HardwareException(refusal ?? "The Intel driver offers no screen power saving.");
+            Check(refusal, "screen power saving");
         }
+
+        /// <summary>An empty refusal means the change was made; null means that no screen took it.</summary>
+        static void Check(string refusal, string what) { if (refusal != "") throw new HardwareException(refusal ?? "The Intel driver offers no " + what + "."); }
+
+        // ---- Contrast in bright light (Intel calls it LACE) ----
+
+        const int LaceEnabled = 5, LaceRead = 8, LaceWrite = 12, LaceTrigger = 16, LaceMost = 24, LaceCount = 28, LaceTable = 32;
+        const int Current = 1, Capability = 4, Custom = 1, RoomLight = 1;
+
+        static byte[] Lace(int read, IntPtr table, int entries)
+        {
+            var b = new byte[40];
+            Put(b, 0, b.Length); b[4] = 1; Put(b, LaceRead, read); Put(b, LaceTrigger, RoomLight); Put(b, LaceMost, entries); Put(b, LaceCount, entries);
+            BitConverter.GetBytes(table.ToInt64()).CopyTo(b, LaceTable);
+            return b;
+        }
+
+        /// <summary>Reads the setting together with its table of light levels, which the driver writes into memory given to it.</summary>
+        static string WithLace(IntPtr output, Func<byte[], string> use)
+        {
+            const int EntrySize = 8;
+            var most = Lace(Capability, IntPtr.Zero, 0);
+            if (ctlGetLACEConfig(output, most) != 0) return null;
+            int entries = BitConverter.ToInt32(most, LaceMost);
+            if (entries < 1 || entries > 4096) return null;
+            IntPtr table = Marshal.AllocHGlobal(entries * EntrySize);
+            try
+            {
+                Marshal.Copy(new byte[entries * EntrySize], 0, table, entries * EntrySize);
+                var b = Lace(Current, table, entries);
+                return ctlGetLACEConfig(output, b) == 0 ? use(b) : null;
+            }
+            finally { Marshal.FreeHGlobal(table); }
+        }
+
+        public static bool? ReadContrast()
+        {
+            string now = OnPanel(Contrast, o => WithLace(o, b => b[LaceEnabled] != 0 ? "on" : "off"));
+            return now == null ? (bool?)null : now == "on";
+        }
+
+        public static void SetContrast(bool on)
+        {
+            Check(OnPanel(Contrast, o => WithLace(o, b =>
+            {
+                b[LaceEnabled] = (byte)(on ? 1 : 0); Put(b, LaceWrite, Custom); // the light levels stay as they were
+                int code = ctlSetLACEConfig(o, b);
+                return code == 0 ? "" : "Intel's driver refused the change (code " + code.ToString("X") + ").";
+            })), "contrast control");
+        }
+
+        // ---- Games ----
+
+        const int FrameLimit = 2, LowLatency = 16, IntegerType = 2, ChoiceType = 4;
+
+        /// <summary>One game feature, for all programs. Value is the 8 bytes of the driver's on/off flag and number.</summary>
+        static int Game(IntPtr device, int feature, int type, bool set, byte[] value)
+        {
+            IntPtr everyProgram = Marshal.AllocHGlobal(8); // an empty name
+            try
+            {
+                Marshal.WriteInt64(everyProgram, 0);
+                var b = new byte[56];
+                Put(b, 0, b.Length); Put(b, 8, feature); BitConverter.GetBytes(everyProgram.ToInt64()).CopyTo(b, 16);
+                b[25] = (byte)(set ? 1 : 0); Put(b, 28, type); value.CopyTo(b, 32);
+                int code = ctlGetSet3DFeature(device, b);
+                Array.Copy(b, 32, value, 0, value.Length);
+                return code;
+            }
+            finally { Marshal.FreeHGlobal(everyProgram); }
+        }
+
+        /// <summary>The driver's list of game features, 72 bytes each.</summary>
+        static List<byte[]> GameFeatures(IntPtr device)
+        {
+            const int EntrySize = 72;
+            var found = new List<byte[]>();
+            var caps = new byte[24];
+            Put(caps, 0, caps.Length);
+            if (ctlGetSupported3DCapabilities(device, caps) != 0) return found;
+            int n = BitConverter.ToInt32(caps, 8);
+            if (n < 1 || n > 256) return found;
+            IntPtr list = Marshal.AllocHGlobal(n * EntrySize);
+            try
+            {
+                var all = new byte[n * EntrySize];
+                Marshal.Copy(all, 0, list, all.Length);
+                BitConverter.GetBytes(list.ToInt64()).CopyTo(caps, 16);
+                if (ctlGetSupported3DCapabilities(device, caps) != 0) return found;
+                Marshal.Copy(list, all, 0, all.Length);
+                for (int i = 0; i < n; i++) found.Add(all.Skip(i * EntrySize).Take(EntrySize).ToArray());
+                return found;
+            }
+            finally { Marshal.FreeHGlobal(list); }
+        }
+
+        public static GameState ReadGames()
+        {
+            return Each((device, output) =>
+            {
+                var features = GameFeatures(device);
+                var limit = features.FirstOrDefault(f => BitConverter.ToInt32(f, 0) == FrameLimit && BitConverter.ToInt32(f, 4) == IntegerType);
+                var latency = features.FirstOrDefault(f => BitConverter.ToInt32(f, 0) == LowLatency && BitConverter.ToInt32(f, 4) == ChoiceType && (f[8] & 2) != 0);
+                var value = new byte[8];
+                var s = new GameState();
+                if (limit != null && Game(device, FrameLimit, IntegerType, false, value) == 0)
+                {
+                    s.Min = BitConverter.ToInt32(limit, 12); s.Max = BitConverter.ToInt32(limit, 16);
+                    s.Limit = value[0] == 0 ? 0 : BitConverter.ToInt32(value, 4);
+                }
+                if (latency != null) // the driver answers "not found" until it is first set, which means off
+                {
+                    value = new byte[8];
+                    s.LowLatency = Game(device, LowLatency, ChoiceType, false, value) == 0 && BitConverter.ToInt32(value, 0) != 0;
+                }
+                return s.Max == 0 && s.LowLatency == null ? null : s;
+            });
+        }
+
+        static void SetGame(int feature, int type, byte[] value, string what)
+        {
+            Check(Each((device, output) =>
+            {
+                if (!GameFeatures(device).Any(f => BitConverter.ToInt32(f, 0) == feature)) return null;
+                int code = Game(device, feature, type, true, value);
+                return code == 0 ? "" : "Intel's driver refused the change (code " + code.ToString("X") + ").";
+            }), what);
+        }
+
+        public static void SetFrameLimit(int fps)
+        {
+            var value = new byte[8];
+            value[0] = (byte)(fps > 0 ? 1 : 0); Put(value, 4, fps > 0 ? fps : 60); // 60 is the driver's own default while off
+            SetGame(FrameLimit, IntegerType, value, "frame limit");
+        }
+
+        public static void SetLowLatency(bool on) { var value = new byte[8]; value[0] = (byte)(on ? 1 : 0); SetGame(LowLatency, ChoiceType, value, "low latency setting"); }
     }
 
     class DellHardware : IHardware
@@ -1128,6 +1292,74 @@ namespace XpsControl
             if (after == null || after.Level != level) throw new HardwareException("Intel's driver kept its old screen power saving.");
         }
 
+        public bool? ReadContrast() { return IntelScreen.ReadContrast(); }
+
+        public void SetContrast(bool on)
+        {
+            IntelScreen.SetContrast(on);
+            if (IntelScreen.ReadContrast() != on) throw new HardwareException("Intel's driver kept its old contrast setting.");
+        }
+
+        // ---- Games (Intel) ----
+
+        public GameState ReadGames() { return IntelScreen.ReadGames(); }
+
+        public void SetFrameLimit(int fps)
+        {
+            var now = IntelScreen.ReadGames();
+            if (now == null || !now.Limits().Contains(fps)) throw new HardwareException("Intel's driver does not offer that frame limit.");
+            IntelScreen.SetFrameLimit(fps);
+            var after = IntelScreen.ReadGames();
+            if (after == null || after.Limit != fps) throw new HardwareException("Intel's driver kept its old frame limit.");
+        }
+
+        public void SetLowLatency(bool on)
+        {
+            IntelScreen.SetLowLatency(on);
+            var after = IntelScreen.ReadGames();
+            if (after == null || after.LowLatency != on) throw new HardwareException("Intel's driver kept its old low latency setting.");
+        }
+
+        // ---- Power plan settings, presence, touchpad and suggestions ----
+
+        public uint? ReadPlanSetting(PlanSetting s, bool pluggedIn)
+        {
+            var v = ReadPlan(ActiveScheme(), s.Group, s.Id);
+            return v == null ? (uint?)null : pluggedIn ? v.Item1 : v.Item2;
+        }
+
+        public void SetPlanSetting(PlanSetting s, bool pluggedIn, uint value)
+        {
+            Guid scheme = ActiveScheme(), group = s.Group, id = s.Id;
+            uint e = pluggedIn ? PowerWriteACValueIndex(IntPtr.Zero, ref scheme, ref group, ref id, value) : PowerWriteDCValueIndex(IntPtr.Zero, ref scheme, ref group, ref id, value);
+            if (e == 0) e = PowerSetActiveScheme(IntPtr.Zero, ref scheme); // makes Windows use the new value now
+            if (e != 0) throw new HardwareException("Windows refused the power setting (code " + e + ").");
+            if (ReadPlanSetting(s, pluggedIn) != value) throw new HardwareException("Windows kept its old power setting.");
+        }
+
+        public List<KeyValuePair<PresenceSwitch, bool>> ReadPresence() { return PresenceSwitch.Read(); }
+        public void SetPresence(PresenceSwitch s, bool on) { s.Set(on); }
+        public TouchpadState ReadTouchpad() { return TouchpadState.Read(); }
+        public void SetTouchpad(Action<TouchpadState> change) { TouchpadState.Set(change); }
+        public bool? ReadSuggestions() { return Owner.IsHere() ? Suggestions.Shown(Suggestions.Now()) : (bool?)null; }
+
+        public void SetSuggestions(bool shown)
+        {
+            const string Kept = "Suggestions";
+            if (shown) // back to what was there before; without that, no values at all, which is Windows' own default
+            {
+                var old = Suggestions.Parse(GetOption(Kept));
+                Suggestions.Set(old != null && Suggestions.Shown(old) ? old : Enumerable.Repeat((int?)null, Suggestions.Count).ToList());
+                SetOption(Kept, null);
+            }
+            else
+            {
+                if (ReadSuggestions() == true) SetOption(Kept, Suggestions.Write(Suggestions.Now()));
+                Suggestions.Set(Enumerable.Repeat((int?)0, Suggestions.Count).ToList());
+            }
+            if (ReadSuggestions() != shown) throw new HardwareException("Windows kept its old suggestion settings.");
+        }
+
         // ---- BIOS menu ----
 
         /// <summary>Restarts straight into the firmware menu. It changes no BIOS setting.</summary>
@@ -1158,6 +1390,26 @@ namespace XpsControl
         const string CpuUse = @"\Processor Information(_Total)\% Processor Utility", CpuSpeed = @"\Processor Information(_Total)\% Processor Performance",
             CpuBase = @"\Processor Information(_Total)\Processor Frequency", GpuUse = @"\GPU Engine(*engtype_3D)\Utilization Percentage", Network = @"\Network Interface(*)\Bytes Received/sec";
         Counters counters;
+        ManagementObject diagnostics; bool noDiagnostics;
+
+        /// <summary>The first fan's speed from Dell's diagnostics; null when this laptop does not offer them.</summary>
+        double? FanSpeed()
+        {
+            if (noDiagnostics) return null;
+            try
+            {
+                if (diagnostics == null)
+                {
+                    diagnostics = isDell ? QueryIfPresent(@"root\dcim\sysman\diagnostics", "SELECT * FROM LegacyDiags").FirstOrDefault() : null;
+                    if (diagnostics == null || !IsDellDiagnostics(Diag(diagnostics, DiagRead.Signature, 0))) { noDiagnostics = true; return null; }
+                }
+                uint r = Diag(diagnostics, DiagRead.FanSpeed, 0).Item1;
+                return DiagRead.Failed(r, DiagRead.FanSpeed) ? (double?)null : r & 0xFFFF;
+            }
+            catch (ManagementException) { noDiagnostics = true; return null; } // the other figures still count
+        }
+
+        static bool IsDellDiagnostics(Tuple<uint, uint> signature) { return signature.Item1 == 0x44494147 && signature.Item2 == 0x44454c4c; }
 
         [DllImport("powrprof.dll")] static extern uint CallNtPowerInformation(int level, IntPtr input, uint inputSize, byte[] output, uint outputSize);
         [DllImport("kernel32.dll")] static extern bool GlobalMemoryStatusEx(byte[] status);
@@ -1179,6 +1431,7 @@ namespace XpsControl
             s.Mbps = highest(Network) * 8 / 1000000;
             try { s.Temperature = Readings.Warmest(QueryIfPresent(Wmi, "SELECT Temperature FROM EsifDeviceInformation").Select(z => Convert.ToInt32(z["Temperature"]))); }
             catch (ManagementException) { } // the other figures still count
+            s.Fan = FanSpeed();
             var battery = new byte[32];
             if (CallNtPowerInformation(5, IntPtr.Zero, 0, battery, 32) == 0) s.Watts = Readings.BatteryWatts(battery);
             var memory = new byte[64];
@@ -1345,6 +1598,13 @@ namespace XpsControl
             Try("Automatic brightness", () => { var v = ReadAutoBrightness(); return v == null ? "no light sensor" : v.Value ? "on" : "off"; });
             Try("Color", () => { var s = ReadColor(); return s == null ? "no choice" : s.Mode + " of " + string.Join(", ", s.Modes) + (s.Limited ? ", limited by Windows now" : ""); });
             Try("Wi-Fi", () => { var s = ReadWifi(); return s == null ? "no card" : s.Down + " down, " + s.Up + " up; band setting " + (s.Band ?? "none") + " of " + string.Join(", ", s.Bands.Select(b => b.Key + "=" + b.Value)); });
+            Try("Intel contrast in bright light", () => { var v = ReadContrast(); return v == null ? "not present" : v.Value ? "on" : "off"; });
+            Try("Intel settings for games", () => { var g = ReadGames(); return g == null ? "not present" : "frame limit " + g.Limit + " (" + g.Min + " to " + g.Max + "), low latency " + (g.LowLatency == null ? "not offered" : g.LowLatency.ToString()); });
+            foreach (var s in PlanSetting.All)
+                Try(s.Title + ", plugged in / battery", () => { uint? ac = ReadPlanSetting(s, true), dc = ReadPlanSetting(s, false); return ac == null ? "not present" : s.Name(ac.Value) + " / " + s.Name(dc.Value); });
+            Try("Presence sensing", () => { var p = ReadPresence(); return p == null ? "not present" : string.Join("; ", p.Select(x => x.Key.Label + ": " + (x.Value ? "on" : "off"))); });
+            Try("Touchpad", () => { var p = ReadTouchpad(); return p == null ? "not present" : p.ToString(); });
+            Try("Windows suggestions", () => ReadSuggestions() + "");
             foreach (string name in new[] { "ThermalMode", "ChargingMode" })
                 Try("Dell Optimizer, " + name, () => DellTool("SystemPowerConfiguration." + name));
             foreach (string name in new[] { "BFn", "DDVWmiMethodFunction", "AWCCWmiMethodFunction" })
@@ -1392,7 +1652,7 @@ namespace XpsControl
             {
                 var clock = System.Diagnostics.Stopwatch.StartNew();
                 var sig = Diag(d, DiagRead.Signature, 0);
-                if (sig.Item1 != 0x44494147 || sig.Item2 != 0x44454c4c) return "present, wrong signature " + sig.Item1.ToString("X") + " " + sig.Item2.ToString("X");
+                if (!IsDellDiagnostics(sig)) return "present, wrong signature " + sig.Item1.ToString("X") + " " + sig.Item2.ToString("X");
                 var parts = new List<string> { "answers in " + clock.ElapsedMilliseconds + " ms" };
                 for (uint i = 0; i < 2; i++)
                 {
@@ -1461,7 +1721,7 @@ namespace XpsControl
         {
             Func<double, double, double, double> wave = (middle, swing, pace) => middle + swing * Math.Sin(step / pace) + swing / 3 * Math.Sin(step / 1.3);
             step++;
-            return new LiveState { Cpu = wave(28, 16, 4), Ghz = boost ? 3.4 : 1.8, Gpu = wave(12, 7, 6), Temperature = Math.Round(wave(46, 4, 9)), Watts = -wave(7.4, 2, 5), Memory = wave(9.1, 0.3, 8), MemoryTotal = 15.6, Mbps = wave(40, 28, 3) };
+            return new LiveState { Cpu = wave(28, 16, 4), Ghz = boost ? 3.4 : 1.8, Gpu = wave(12, 7, 6), Temperature = Math.Round(wave(46, 4, 9)), Watts = -wave(7.4, 2, 5), Memory = wave(9.1, 0.3, 8), MemoryTotal = 15.6, Mbps = wave(40, 28, 3), Fan = locked ? (double?)Math.Round(Math.Max(0, wave(1800, 2200, 5))) : null };
         }
         public int? ReadBrightness() { return brightness; }
         public void SetBrightness(int percent) { Wait(); brightness = percent; }
@@ -1489,6 +1749,29 @@ namespace XpsControl
         public void SetOption(string name, string value) { if (value == null) options.Remove(name); else options[name] = value; }
         public ScreenSaving ReadScreenSaving() { return new ScreenSaving { Level = saving, Max = 3 }; }
         public void SetScreenSaving(int level) { Wait(); saving = level; }
+        readonly Dictionary<string, uint> plan = new Dictionary<string, uint>();
+        public uint? ReadPlanSetting(PlanSetting s, bool pluggedIn)
+        {
+            uint v;
+            if (plan.TryGetValue(s.Title + pluggedIn, out v)) return v;
+            v = s == PlanSetting.Cooling ? (pluggedIn ? 1u : 0u) : s.BatteryOnly ? 30u : s.Title.Contains("minutes") ? (pluggedIn ? 600u : 180u) : s.Title.StartsWith("Wi-Fi") ? (pluggedIn ? 0u : 2u) : 1u; // as the DX13260 came
+            return v;
+        }
+        public void SetPlanSetting(PlanSetting s, bool pluggedIn, uint value) { Wait(); plan[s.Title + pluggedIn] = value; }
+        readonly HashSet<PresenceSwitch> presence = new HashSet<PresenceSwitch>();
+        public List<KeyValuePair<PresenceSwitch, bool>> ReadPresence() { return PresenceSwitch.All.Select(s => new KeyValuePair<PresenceSwitch, bool>(s, presence.Contains(s))).ToList(); }
+        public void SetPresence(PresenceSwitch s, bool on) { Wait(); if (on) presence.Add(s); else presence.Remove(s); }
+        TouchpadState touchpad = new TouchpadState(TouchpadState.Empty()) { Tap = true, WithMouse = true, Speed = 10 };
+        public TouchpadState ReadTouchpad() { return touchpad; }
+        public void SetTouchpad(Action<TouchpadState> change) { Wait(); change(touchpad); }
+        bool suggestions = true, contrast = true, latency; int limit;
+        public bool? ReadSuggestions() { return suggestions; }
+        public void SetSuggestions(bool shown) { Wait(); suggestions = shown; }
+        public bool? ReadContrast() { return contrast; }
+        public void SetContrast(bool on) { Wait(); contrast = on; }
+        public GameState ReadGames() { return new GameState { Min = 30, Max = 300, Limit = limit, LowLatency = latency }; }
+        public void SetFrameLimit(int fps) { Wait(); limit = fps; }
+        public void SetLowLatency(bool on) { Wait(); latency = on; }
         public void RestartToBios() { throw new HardwareException("Demo mode: nothing was restarted."); }
         public string Report() { return "Demo mode: no hardware was read.\r\n"; }
     }

@@ -1,13 +1,13 @@
-# XPS Control 0.5.1
+# XPS Control 0.6.0
 
 A small tray app for Dell laptops that puts the useful controls in one compact window: Quiet, Balanced and Turbo modes
-that you can edit, refresh rate, display profiles, brightness, live graphs, Wi-Fi band, an 80% charge alert and pausing
-Dell's background software. Dell thermal modes and charge limits appear on laptops that offer them.
-One exe of about 150 KB. It uses .NET Framework 4.8, which Windows 11 already includes. No service, no updater,
+that you can edit, refresh rate, display profiles, brightness, live graphs and fan speed, sleep and lid settings, presence sensing,
+touchpad, Wi-Fi band, an 80% charge alert, Windows' suggestions and pausing Dell's background software. Dell thermal modes and charge limits appear on laptops that offer them.
+One exe of about 200 KB. It uses .NET Framework 4.8, which Windows 11 already includes. No service, no updater,
 no network access, and no polling while the window is hidden. The live graphs stay in memory and are never sent anywhere.
 
-**Status:** modes, refresh rate and display settings were tested on an XPS 13 DX13260. Pausing Dell's software, the Wi-Fi
-band, starting with Windows and following the charger were tested only with a simulated laptop.
+**Status:** modes, refresh rate, display, power, presence, touchpad and Intel settings, and pausing Dell's software, were tested on an XPS 13
+DX13260. The Wi-Fi band, starting with Windows and following the charger were tested only with a simulated laptop.
 
 - `XpsControl.exe` asks for administrator rights, because Dell's firmware refuses its calls without them.
 - `XpsControl.exe --demo` shows the window with a pretend laptop and changes nothing.
@@ -55,6 +55,11 @@ source stays within C# 5. With the .NET SDK, `dotnet build -c Release` works too
 - Screen power saving: Intel's Graphics Control Library, `ControlLib.dll`, which comes with the graphics driver.
 - Automatic brightness: `ADAPTBRIGHT` in the active power plan. Brightness: `WmiMonitorBrightnessMethods` in `root\wmi`.
 - Screen color: Windows' `DisplayConfigSetDeviceInfo`, for HDR and automatic color management (Windows 11 24H2 or later).
+- Power page: the active power plan, through `powrprof.dll`. Each power source has its own value.
+- Presence: Windows' `HumanPresenceSettings`. Touchpad: `SystemParametersInfo` (Windows 11 24H2 or later).
+- Contrast in bright light, frame limit and low latency: the same Intel library as screen power saving.
+- Suggestions: Windows' own switches for this user. The old values are kept in `HKLM\SOFTWARE\XpsControl`.
+- Fan speed: a read-only call to Dell's diagnostics (`LegacyDiags`).
 - Wi-Fi band: the card's own Preferred Band setting, through Windows' `Set-NetAdapterAdvancedProperty`.
 - Start with Windows: a copy in `C:\Program Files\XPS Control` and a scheduled task named XPS Control.
 - BIOS menu: `shutdown /r /fw`. It changes no BIOS setting.

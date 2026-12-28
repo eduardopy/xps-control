@@ -207,12 +207,12 @@ namespace XpsControl
         }
     }
 
-    enum Page { Home, Modes, Display, Laptop }
+    enum Page { Home, Modes, Display, Power, Laptop, System }
 
     /// <summary>Everything the Display page shows, read together because one change can move several of them.</summary>
     class DisplayState
     {
-        public ColorState Color; public ScreenSaving Saving; public RefreshState Screen; public int? Brightness; public bool? Auto;
+        public ColorState Color; public ScreenSaving Saving; public RefreshState Screen; public int? Brightness; public bool? Auto, Contrast; public GameState Games;
         public readonly List<string> Problems = new List<string>();
 
         public static DisplayState Read(IHardware hw)
@@ -224,6 +224,8 @@ namespace XpsControl
             Try("Refresh rate", () => d.Screen = hw.ReadRefresh());
             Try("Brightness", () => d.Brightness = hw.ReadBrightness());
             Try("Automatic brightness", () => d.Auto = hw.ReadAutoBrightness());
+            Try("Contrast", () => d.Contrast = hw.ReadContrast());
+            Try("Games", () => d.Games = hw.ReadGames());
             return d;
         }
     }
@@ -272,7 +274,7 @@ namespace XpsControl
             }
             status = AddLabel("Reading the laptop…", theme.Muted, 10);
             // At the bottom, so that they stay put: the window grows upwards from the taskbar.
-            tabs = AddRow(new[] { Choice(Page.Home, "Home"), Choice(Page.Modes, "Modes"), Choice(Page.Display, "Display"), Choice(Page.Laptop, "Laptop") }, ShowPage);
+            tabs = AddRow(new[] { Choice(Page.Home, "Home"), Choice(Page.Modes, "Modes"), Choice(Page.Display, "Display"), Choice(Page.Power, "Power"), Choice(Page.Laptop, "Laptop"), Choice(Page.System, "System") }, ShowPage);
             tabs.Panel.Margin = new Padding(0, S(6), 0, 0);
             tabs.Select(Page.Home);
 
@@ -331,7 +333,8 @@ namespace XpsControl
             {
                 if (next == Page.Home) await Poll();
                 if (next == Page.Display) await RefreshDisplay(); // the brightness keys may have been used
-                if (next == Page.Laptop) await UpdateWifi();
+                if (next == Page.Power) await RefreshPower();
+                if (next == Page.Laptop) { await RefreshLaptop(); await UpdateWifi(); }
             }
             catch (Exception e) { Say(e.Message, true); }
         }
@@ -366,6 +369,21 @@ namespace XpsControl
             row = AddRow(new[] { Choice(false, off), Choice(true, on) }, v => Apply("Changing " + what, () => set(v), async () => row.Select(await Run(read)),
                 char.ToUpper(what[0]) + what.Substring(1) + (v ? " is on." : " is off.")));
             row.Select(now);
+        }
+
+        /// <summary>One line: what it is on the left, Off and On on the right.</summary>
+        ChoiceRow<bool> AddToggle(string label, Action<bool> set, Func<Task> refresh)
+        {
+            var row = new ChoiceRow<bool>(theme, S(28), S(4), new[] { Choice(false, "Off"), Choice(true, "On") }, on => Apply("Changing it", () => set(on), refresh, label + (on ? ": on." : ": off.")));
+            foreach (Control b in row.Panel.Controls) b.AccessibleName = label + ", " + b.Text;
+            row.Panel.Dock = DockStyle.Fill;
+            var line = new TableLayoutPanel { ColumnCount = 2, RowCount = 1, Width = RowWidth + S(4), Height = S(28), Margin = new Padding(0, S(2), 0, S(2)) };
+            line.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 70)); line.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 30));
+            line.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            line.Controls.Add(new Label { Text = label, Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft, Margin = Padding.Empty, AutoEllipsis = true, UseMnemonic = false });
+            line.Controls.Add(row.Panel);
+            into.Controls.Add(line);
+            return row;
         }
 
         async Task<T> Run<T>(Func<T> work)
@@ -403,10 +421,14 @@ namespace XpsControl
             await Section("Mode editor", Page.Modes, BuildEditor);
             await Section("Thermal mode", Page.Modes, BuildThermal);
             await Section("Display", Page.Display, async () => problems.AddRange(await BuildDisplay()));
+            await Section("Power", Page.Power, BuildPower);
+            await Section("Presence", Page.Laptop, BuildPresence);
+            await Section("Touchpad", Page.Laptop, BuildTouchpad);
             await Section("Wi-Fi", Page.Laptop, BuildWifi);
-            await Section("Dell software", Page.Laptop, BuildDellSoftware);
-            await Section("This app", Page.Laptop, BuildApp);
-            into = pages[Page.Laptop];
+            await Section("Dell software", Page.System, BuildDellSoftware);
+            await Section("Windows suggestions", Page.System, BuildSuggestions);
+            await Section("This app", Page.System, BuildApp);
+            into = pages[Page.System];
             BuildShortcuts();
             Say(problems.Count == 0 ? "Ready." : string.Join("\n", problems), problems.Count > 0);
             SystemEvents.PowerModeChanged += PowerChanged;
@@ -417,6 +439,7 @@ namespace XpsControl
         // ---- Home: live figures ----
 
         readonly List<Tile> tiles = new List<Tile>();
+        bool hasFan;
 
         void BuildTiles()
         {
@@ -443,7 +466,10 @@ namespace XpsControl
             tiles[2].Add(s.Watts == null ? null : (double?)Math.Abs(s.Watts.Value), Number(s.Watts == null ? null : (double?)Math.Abs(s.Watts.Value), "0.0") + " W " + (s.Watts > 0 ? "in" : s.Watts < 0 ? "out" : ""));
             tiles[3].Add(s.Gpu, Number(s.Gpu) + "%");
             tiles[4].Add(s.Memory, Number(s.Memory, "0.0") + " of " + Number(s.MemoryTotal) + " GB", s.MemoryTotal);
-            tiles[5].Add(s.Mbps, Number(s.Mbps, s.Mbps < 10 ? "0.0" : "0") + " Mbps");
+            hasFan |= s.Fan != null; // a fan is worth more than the download speed, and there is room for one of them
+            tiles[5].Text = hasFan ? "Fan" : "Download";
+            if (hasFan) tiles[5].Add(s.Fan, s.Fan > 0 ? Number(s.Fan) + " rpm" : "Off");
+            else tiles[5].Add(s.Mbps, Number(s.Mbps, s.Mbps < 10 ? "0.0" : "0") + " Mbps");
         }
 
         async Task Poll()
@@ -684,7 +710,7 @@ namespace XpsControl
 
         async Task BuildAlert()
         {
-            AddLabel("Apps cannot set a charge limit on this laptop. Look for one in the BIOS menu (Laptop page).", theme.Muted);
+            AddLabel("Apps cannot set a charge limit on this laptop. Look for one in the BIOS menu (System page).", theme.Muted);
             bool now = await Run(() => hw.GetOption("ChargeAlert")) != null;
             AddSwitch("the charge alert", now, () => hw.GetOption("ChargeAlert") != null, on =>
             {
@@ -705,7 +731,8 @@ namespace XpsControl
 
         ChoiceRow<string> lookRow, colorRow;
         ChoiceRow<int> savingRow;
-        ChoiceRow<bool> autoRow;
+        ChoiceRow<bool> autoRow, contrastRow, latencyRow;
+        ChoiceRow<int> limitRow;
         Label lookNote, colorNote, brightnessText;
         TrackBar brightness;
 
@@ -743,6 +770,14 @@ namespace XpsControl
                     l => Apply(l == 0 ? "Screen power saving off" : "Screen power saving", () => hw.SetScreenSaving(l), RefreshDisplay));
                 Note("Dims the backlight and shifts contrast to hide it. Off gives the truest picture.");
             }
+            if (now.Contrast != null) contrastRow = AddToggle("More contrast in bright light (Intel)", hw.SetContrast, RefreshDisplay);
+            if (now.Games != null)
+            {
+                Heading("Games (Intel)");
+                if (now.Games.Max > 0) limitRow = AddRow(now.Games.Limits().Select(l => Choice(l, l == 0 ? "No limit" : l + " fps")), l => Apply(l == 0 ? "No frame limit" : l + " fps limit", () => hw.SetFrameLimit(l), RefreshDisplay));
+                if (now.Games.LowLatency != null) latencyRow = AddToggle("Low latency", hw.SetLowLatency, RefreshDisplay);
+                Note("A frame limit saves battery and heat in games.");
+            }
             Heading("More in Windows");
             AddRow(new[] { Choice("ms-settings:nightlight", "Night light"), Choice("colorcpl.exe", "Color profiles"), Choice("ms-settings:display", "All settings") }, OpenWindows);
             ShowDisplay(now);
@@ -771,10 +806,104 @@ namespace XpsControl
                 colorNote.Text = "Accurate shows colors as intended in every app. HDR is for HDR video and games.";
             }
             if (savingRow != null) savingRow.Select(now.Saving == null ? 0 : now.Saving.Level, now.Saving != null);
+            if (contrastRow != null) contrastRow.Select(now.Contrast == true, now.Contrast != null);
+            if (limitRow != null) limitRow.Select(now.Games == null ? 0 : now.Games.Limit, now.Games != null);
+            if (latencyRow != null) latencyRow.Select(now.Games != null && now.Games.LowLatency == true, now.Games != null);
+            Fit();
+        }
+
+        // ---- Power page ----
+
+        class PlanRow { public PlanSetting Setting; public ChoiceRow<uint> Row; public Label Heading; }
+        readonly List<PlanRow> planRows = new List<PlanRow>();
+        ChoiceRow<bool> sourceRow;
+        bool showPlugged;
+
+        async Task BuildPower()
+        {
+            showPlugged = hw.PluggedIn;
+            sourceRow = AddRow(new[] { Choice(false, "On battery"), Choice(true, "Plugged in") }, async plugged => { showPlugged = plugged; try { await RefreshPower(); } catch (Exception e) { Say(e.Message, true); } });
+            sourceRow.Panel.Margin = new Padding(0, S(4), 0, 0);
+            Note("Each has its own settings. Windows keeps them, so they also work while this app is closed.");
+            foreach (var each in PlanSetting.All)
+            {
+                var s = each;
+                var now = await Run(() => new[] { hw.ReadPlanSetting(s, false), hw.ReadPlanSetting(s, true) });
+                if (now[0] == null) continue;
+                var row = new PlanRow { Setting = s, Heading = AddLabel(s.Title, theme.Text, 8, true) };
+                row.Row = AddRow(s.BatteryOnly ? s.Choices(now[0]) : s.Choices(now), v =>
+                {
+                    bool plugged = showPlugged;
+                    Apply("Changing it", () => hw.SetPlanSetting(s, plugged, v), RefreshPower, s.Title + ": " + s.Name(v) + (plugged ? ", plugged in." : ", on battery."));
+                });
+                if (s.Note != null) Note(s.Note);
+                planRows.Add(row);
+            }
+            await RefreshPower();
+        }
+
+        async Task RefreshPower()
+        {
+            if (sourceRow == null) return;
+            bool plugged = showPlugged;
+            var now = await Run(() => planRows.Select(r => hw.ReadPlanSetting(r.Setting, plugged)).ToList());
+            sourceRow.Select(plugged);
+            for (int i = 0; i < now.Count; i++)
+            {
+                planRows[i].Row.Select(now[i] ?? 0, now[i] != null);
+                planRows[i].Heading.Visible = planRows[i].Row.Panel.Visible = !(plugged && planRows[i].Setting.BatteryOnly);
+            }
             Fit();
         }
 
         // ---- Laptop page ----
+
+        readonly Dictionary<PresenceSwitch, ChoiceRow<bool>> presenceRows = new Dictionary<PresenceSwitch, ChoiceRow<bool>>();
+        ChoiceRow<bool> tapRow, scrollRow, mouseRow;
+        TrackBar speed; Label speedText;
+
+        async Task BuildPresence()
+        {
+            var now = await Run(hw.ReadPresence);
+            if (now == null) return;
+            Heading("When you are away or looking away");
+            foreach (var p in now) { var s = p.Key; presenceRows[s] = AddToggle(s.Label, on => hw.SetPresence(s, on), RefreshLaptop); }
+            Note("Windows does this with the camera's presence sensor.");
+            AddRow(new[] { Choice("ms-settings:presence", "Distance and timing in Windows") }, OpenWindows);
+            ShowPresence(now);
+        }
+
+        void ShowPresence(List<KeyValuePair<PresenceSwitch, bool>> now)
+        {
+            foreach (var row in presenceRows) row.Value.Select(now != null && now.Any(p => p.Key == row.Key && p.Value), now != null);
+        }
+
+        async Task BuildTouchpad()
+        {
+            var now = await Run(hw.ReadTouchpad);
+            if (now == null) return;
+            Heading("Touchpad");
+            tapRow = AddToggle("Tap to click", on => hw.SetTouchpad(t => t.Tap = on), RefreshLaptop);
+            scrollRow = AddToggle("Reverse scrolling", on => hw.SetTouchpad(t => t.Reversed = on), RefreshLaptop);
+            mouseRow = AddToggle("Stay on with a mouse plugged in", on => hw.SetTouchpad(t => t.WithMouse = on), RefreshLaptop);
+            speedText = AddLabel("", theme.Muted, 4);
+            speed = AddSlider("Pointer speed", 1, 20, v => speedText.Text = "Pointer speed " + v, v => Apply("Pointer speed " + v, () => hw.SetTouchpad(t => t.Speed = v), RefreshLaptop));
+            ShowTouchpad(now);
+        }
+
+        void ShowTouchpad(TouchpadState now)
+        {
+            if (tapRow == null) return;
+            tapRow.Select(now != null && now.Tap, now != null); scrollRow.Select(now != null && now.Reversed, now != null); mouseRow.Select(now != null && now.WithMouse, now != null);
+            if (now == null) return;
+            speed.Value = Math.Max(speed.Minimum, Math.Min(speed.Maximum, now.Speed)); speedText.Text = "Pointer speed " + now.Speed;
+        }
+
+        async Task RefreshLaptop()
+        {
+            if (presenceRows.Count > 0) ShowPresence(await Run(hw.ReadPresence));
+            if (tapRow != null) ShowTouchpad(await Run(hw.ReadTouchpad));
+        }
 
         Label wifiNote;
 
@@ -803,6 +932,17 @@ namespace XpsControl
             if (now != null) wifiNote.Text = WifiBands.Describe(now);
         }
 
+        // ---- System page ----
+
+        async Task BuildSuggestions()
+        {
+            var now = await Run(hw.ReadSuggestions);
+            if (now == null) return;
+            Heading("Windows' tips, promoted apps and offers");
+            AddSwitch("suggestions in Windows", now == true, () => hw.ReadSuggestions() == true, hw.SetSuggestions, "Off", "Shown");
+            Note("In Start, Settings, File Explorer and notifications. Some of it changes at the next sign-in.");
+        }
+
         async Task BuildDellSoftware()
         {
             var now = await Run(hw.ReadDellSoftware);
@@ -813,7 +953,7 @@ namespace XpsControl
             Action<DellSoftware> show = d =>
             {
                 string size = d.Megabytes >= 1000 ? (d.Megabytes / 1000.0).ToString("0.0") + " GB" : d.Megabytes + " MB";
-                caption.Text = d.Programs + " programs, about " + size + " of memory" + (d.Paused ? " still running" : "");
+                caption.Text = d.Programs + " programs, about " + size + " of memory" + (d.Paused && d.Programs > 0 ? ", still running until you restart" : "");
                 row.Select(d.Paused);
             };
             row = AddRow(new[] { Choice(false, "Running"), Choice(true, "Paused") }, pause =>
