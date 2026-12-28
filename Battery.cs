@@ -140,6 +140,9 @@ namespace XpsControl
     /// <summary>Asks Windows' powercfg for its records. Both only read; the files go to a folder of this app's own and are deleted at once.</summary>
     static class BatteryRecords
     {
+        /// <summary>Whether something read then should be read again. A clock that was set back counts as well.</summary>
+        public static bool Due(DateTime read, int hours, DateTime now) { return now < read || (now - read).TotalHours >= hours; }
+
         static T Ask<T>(string arguments, string file, Func<string, T> read)
         {
             string folder = DellCatalog.PrivateFolder();

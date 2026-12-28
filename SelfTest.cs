@@ -186,6 +186,8 @@ namespace XpsControl
             Check("unknown energy record refused", refused);
             Check("names in the energy record", AppNames.For("Unknown") == null && AppNames.For("System Interrupts") == "Windows itself" && AppNames.For(@"\Device\HarddiskVolume3\Windows\System32\svchost.exe [netsvcs] [wuauserv]") == "Windows itself" &&
                 AppNames.For("Microsoft.LockApp_10.0.1_neutral__cw5n1h2txyewy") == "Windows itself" && AppNames.For("Microsoft.WindowsTerminal_1.2.3_x64__8wekyb3d8bbwe") == "Windows Terminal" && AppNames.For(@"\Device\Nowhere9\Apps\some.tool.exe") == "some.tool" && AppNames.For(@"\Device\Nowhere9\Some-Tool-1.2.0.exe") == "Some-Tool");
+            var readAt = new DateTime(2026, 12, 28, 8, 0, 0);
+            Check("app list read again only when due", !BatteryRecords.Due(readAt, 24, readAt.AddHours(23.9)) && BatteryRecords.Due(readAt, 24, readAt.AddHours(24)) && BatteryRecords.Due(readAt, 1, readAt.AddHours(2)) && BatteryRecords.Due(readAt, 24, readAt.AddHours(-1)) && BatteryRecords.Due(DateTime.MinValue, 24, readAt));
             var gauge = new DrainMeter(); var noon = new DateTime(2026, 12, 28, 12, 0, 0);
             bool quietStart = gauge.Step(noon, 40000, "Quiet") == null; var minute = gauge.Step(noon.AddMinutes(1), 39900, "Quiet");
             Check("a minute on battery is counted", quietStart && minute != null && Math.Abs(minute.Wh - 0.1) < 0.0001 && Math.Abs(minute.Hours - 1 / 60.0) < 0.0001);

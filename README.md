@@ -1,4 +1,4 @@
-# XPS Control 0.10.0
+# XPS Control 0.10.1
 
 > **Unofficial and experimental.** Not made, endorsed or supported by Dell, Intel or Microsoft; their names belong to them. It changes real
 > laptop settings and comes without warranty. So far it has been tested on one laptop.
@@ -18,6 +18,7 @@ DX13260. The Wi-Fi band, starting with Windows and following the charger were te
 
 Starting the app only reads, until you turn on Auto refresh rate or pick a mode. The mode you last picked on battery, or
 plugged in, comes back when the charger changes. Turn that off under Modes, Follow the charger.
+The window closes to the tray when you click somewhere else, unless you choose Stay open on the System page.
 Every change is read back from the laptop, and a refusal is shown. Settings stay after you close or delete the app.
 Before deleting it, choose Balanced, set Dell's software to Running and turn Start with Windows off. Then delete
 `C:\Program Files\XPS Control` as well.
@@ -62,6 +63,7 @@ These are the originals. Change any of them on the Modes page. With Auto refresh
 
 - **How long it lasts** and the last 7 days come from Windows' own battery report.
 - **What used it** comes from Windows' energy record, for the last day or week. It covers use on battery only. Part of it belongs to no app, and the page says how much.
+  Windows takes a few seconds to write it out, so it is read only when you open the page, and at most once a day unless you choose more often or click Read it now.
 - **Which mode lasts longest** is off until you turn it on. The app then notes once a minute how much the battery lost in the mode in use, and shows a
   figure after half an hour. Time asleep or plugged in does not count. Only the totals for each mode are kept, in `HKLM\SOFTWARE\XpsControl`.
 

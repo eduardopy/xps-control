@@ -367,11 +367,30 @@ namespace XpsControl
             tray = new NotifyIcon { Icon = Icon, Text = "XPS Control", Visible = true, ContextMenuStrip = new ContextMenuStrip() };
             tray.ContextMenuStrip.Items.Add("Open", null, (s, e) => Open());
             tray.ContextMenuStrip.Items.Add("Exit", null, (s, e) => { exiting = true; Close(); });
-            tray.MouseClick += (s, e) => { if (e.Button != MouseButtons.Left) return; if (Visible) Hide(); else Open(); };
+            tray.MouseClick += (s, e) => { if (e.Button != MouseButtons.Left) return; if (Visible) Hide(); else if (sinceLeft == null || sinceLeft.ElapsedMilliseconds > 600) Open(); }; // the click on the icon may be what closed it
+            leaving.Tick += (s, e) => { leaving.Stop(); if (Visible && !stayOpen && LeftForAnother()) { Hide(); sinceLeft = System.Diagnostics.Stopwatch.StartNew(); } };
+            Deactivate += (s, e) => leaving.Start();
+            Activated += (s, e) => leaving.Stop();
             timer.Tick += async (s, e) => await Poll();
             VisibleChanged += (s, e) => { timer.Enabled = Visible; foreach (var t in tiles) t.Restart(); }; // nothing is read while the window is hidden
             alertTimer.Tick += (s, e) => { CheckBattery(); Measure(); };
             Load += (s, e) => Start();
+        }
+
+        readonly System.Windows.Forms.Timer leaving = new System.Windows.Forms.Timer { Interval = 150 }; // Windows needs a moment to settle on the next window
+        System.Diagnostics.Stopwatch sinceLeft;
+        bool stayOpen = true; // until the choice has been read
+        public bool KeepOpen; // for tests that click from outside
+
+        [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out int process);
+
+        /// <summary>False for this app's own dialogs, and while an admin prompt covers everything.</summary>
+        static bool LeftForAnother()
+        {
+            int id; IntPtr now = GetForegroundWindow();
+            if (now == IntPtr.Zero || GetWindowThreadProcessId(now, out id) == 0) return false;
+            return id != System.Diagnostics.Process.GetCurrentProcess().Id;
         }
 
         static FlowLayoutPanel Column(Padding padding) { return new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoSize = true, Margin = Padding.Empty, Padding = padding }; }
@@ -1156,7 +1175,7 @@ namespace XpsControl
 
         // ---- Battery page ----
 
-        const string Drain = "Drain ", Measuring = "Compare modes";
+        const string Drain = "Drain ", Measuring = "Compare modes", AppHours = "App list hours";
         Label lifeText;
         Bars dayBars, appBars, modeBars;
         ChoiceRow<int> periodRow;
@@ -1165,7 +1184,7 @@ namespace XpsControl
         double fullWh;
         int period; // 0: the last day, 1: the last week
         bool measuring, readingBattery;
-        DateTime batteryRead;
+        DateTime appsRead; int appHours = 24;
         readonly DrainMeter meter = new DrainMeter();
 
         Bars AddBars(float labels, float figures)
@@ -1190,6 +1209,14 @@ namespace XpsControl
             periodRow.Panel.Margin = new Padding(0, 0, 0, S(4));
             appBars = AddBars(0.4f, 0.3f);
             appNote = Note("");
+            Note("Reading this list is the slowest thing the app does, so it only happens when you open this page, and at most:").Margin = new Padding(0, 0, 0, S(4));
+            int.TryParse(await Run(() => hw.GetOption(AppHours)), out appHours);
+            if (appHours != 1 && appHours != 12) appHours = 24;
+            ChoiceRow<int> oftenRow = null;
+            oftenRow = AddRow(new[] { Choice(24, "Once a day"), Choice(12, "Twice a day"), Choice(1, "Every hour") }, v => Apply("Saving", () => hw.SetOption(AppHours, v == 24 ? null : v.ToString(CultureInfo.InvariantCulture)), () => { appHours = v; oftenRow.Select(v); return Task.FromResult(0); }, "Saved."));
+            oftenRow.Select(appHours);
+            oftenRow.Panel.Margin = new Padding(0, 0, 0, S(4));
+            AddRow(new[] { Choice(true, "Read it now") }, async v => { try { await RefreshBattery(true); } catch (Exception e) { Say(e.Message, true); } });
             Heading("Which mode lasts longest");
             Note("While this is on, the app compares the battery once a minute as you work on battery. It depends on what you do, so give each mode a few hours.").Margin = new Padding(0, 0, 0, S(4));
             measuring = await Run(() => hw.GetOption(Measuring)) != null;
@@ -1206,19 +1233,21 @@ namespace XpsControl
             ShowApps();
         }
 
-        async Task RefreshBattery()
+        async Task RefreshBattery(bool appsToo = false)
         {
             if (modeBars == null) return;
             await ShowMeasured();
-            if (readingBattery || (DateTime.Now - batteryRead).TotalMinutes < 5) return;
+            if (readingBattery) return;
             readingBattery = true;
-            Say("Reading Windows' battery records\u2026", false);
             string problem = null;
             // Not through the gate: it takes a few seconds, and the other controls should keep working.
             try { ShowHistory(await Task.Run((Func<BatteryHistory>)hw.ReadBatteryHistory)); } catch (Exception e) { problem = e.Message; }
-            try { appPower = await Task.Run((Func<AppPowerList[]>)hw.ReadAppPower); } catch (Exception e) { problem = problem ?? e.Message; }
+            if (appsToo || appPower == null || BatteryRecords.Due(appsRead, appHours, DateTime.Now))
+            {
+                Say("Reading which apps used the battery\u2026", false);
+                try { appPower = await Task.Run((Func<AppPowerList[]>)hw.ReadAppPower); appsRead = DateTime.Now; } catch (Exception e) { problem = problem ?? e.Message; }
+            }
             readingBattery = false;
-            if (problem == null) batteryRead = DateTime.Now;
             ShowApps();
             try { await ShowMeasured(); } catch (Exception e) { problem = problem ?? e.Message; }
             Say(problem ?? "Ready.", problem != null);
@@ -1239,18 +1268,20 @@ namespace XpsControl
             dayBars.Show(h.Days.Select(d => new BarLine { Label = d.Day.ToString("ddd d MMM", CultureInfo.CurrentCulture), First = d.Used, Second = d.Asleep, Text = d.Used + d.Asleep < 0.05 ? "none" : Number(d.Used, "0.0") + " + " + Wh(d.Asleep) }));
         }
 
+        string ReadAt() { return "Read " + (appsRead.Date == DateTime.Today ? "today" : appsRead.ToString("ddd d MMM", CultureInfo.CurrentCulture)) + " at " + appsRead.ToString("t", CultureInfo.CurrentCulture) + "."; }
+
         void ShowApps()
         {
             const int Shown = 7;
             periodRow.Select(period);
             var now = appPower == null ? null : appPower[period];
-            if (now == null || now.Total <= 0) { appBars.Show(new BarLine[0]); appNote.Text = now == null ? "Not read yet." : "Windows has no use on battery on record for this time."; Fit(); return; }
+            if (now == null || now.Total <= 0) { appBars.Show(new BarLine[0]); appNote.Text = now == null ? "Not read yet." : "Windows has no use on battery on record for this time. " + ReadAt(); Fit(); return; }
             Func<string, double, BarLine> line = (name, wh) => new BarLine { Label = name, First = wh, Text = Wh(wh) + ", " + Number(100 * wh / now.Total) + "%" };
             var lines = now.Apps.Take(Shown).Select(a => line(a.Name, a.Wh)).ToList();
             var rest = now.Apps.Skip(Shown).ToList();
             if (rest.Count > 0) lines.Add(line(rest.Count + (rest.Count == 1 ? " other" : " others"), rest.Sum(a => a.Wh)));
             appBars.Show(lines);
-            appNote.Text = "An app in front also counts the screen. Windows could not tie the other " + Number(100 * (1 - now.Known / now.Total)) + "% to any app.";
+            appNote.Text = "An app in front also counts the screen. Windows could not tie the other " + Number(100 * (1 - now.Known / now.Total)) + "% to any app. " + ReadAt();
             Fit();
         }
 
@@ -1600,6 +1631,14 @@ namespace XpsControl
             Heading("Start with Windows");
             Note("Installs this version in Program Files and starts it in the tray. After an update, click On again.").Margin = new Padding(0, 0, 0, S(4));
             AddSwitch("starting with Windows", auto, hw.ReadAutostart, hw.SetAutostart);
+            Heading("When you click somewhere else");
+            stayOpen = KeepOpen || await Run(() => hw.GetOption("Stay open")) != null;
+            AddSwitch("staying open", stayOpen, () => hw.GetOption("Stay open") != null, on =>
+            {
+                hw.SetOption("Stay open", on ? "1" : null);
+                BeginInvoke((Action)(() => stayOpen = KeepOpen || on));
+            }, "Close to the tray", "Stay open");
+            Note("Closed, the app reads nothing. The live graphs only run while the window is open.");
             Heading("Keyboard shortcuts");
             hotkeys = new List<Hotkey>
             {
@@ -1758,7 +1797,7 @@ namespace XpsControl
                 Application.SetCompatibleTextRenderingDefault(false);
                 string s = args.FirstOrDefault(a => a.StartsWith("--scale="));
                 float? scale = s == null ? (float?)null : float.Parse(s.Substring(8), CultureInfo.InvariantCulture);
-                Application.Run(new MainForm(demo ? new DemoHardware(args.Contains("--locked")) : (IHardware)new DellHardware(), scale, args.Contains("--tray")));
+                Application.Run(new MainForm(demo ? new DemoHardware(args.Contains("--locked")) : (IHardware)new DellHardware(), scale, args.Contains("--tray")) { KeepOpen = args.Contains("--stay") });
                 return 0;
             }
         }
