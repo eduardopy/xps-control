@@ -185,7 +185,15 @@ namespace XpsControl
             }
         }
 
+        /// <summary>Does without the message when Windows will not let it draw, such as behind the lock screen or an admin prompt.</summary>
         public void Say(string newTitle, string newNote)
+        {
+            try { Draw(newTitle, newNote); }
+            catch (OutOfMemoryException) { Hide(); } // what .NET calls any refusal to draw
+            catch (ExternalException) { Hide(); }
+        }
+
+        void Draw(string newTitle, string newNote)
         {
             title = newTitle; note = newNote;
             int width = Math.Max(TextRenderer.MeasureText(title, large).Width, TextRenderer.MeasureText(note, small).Width) + (int)(48 * scale);
@@ -244,7 +252,7 @@ namespace XpsControl
         readonly Popup popup;
         readonly NotifyIcon tray;
         readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer { Interval = 2000 };
-        readonly System.Windows.Forms.Timer alertTimer = new System.Windows.Forms.Timer { Interval = 60000 }; // runs only if the owner turned the alert on
+        readonly System.Windows.Forms.Timer alertTimer = new System.Windows.Forms.Timer { Interval = 60000 }; // runs only if the owner turned on the alert or Quiet at low battery
         readonly SemaphoreSlim gate = new SemaphoreSlim(1, 1); // one hardware call at a time
         readonly ChargeAlert alert = new ChargeAlert();
         FlowLayoutPanel into; // where the next label or row goes
@@ -291,7 +299,7 @@ namespace XpsControl
             tray.MouseClick += (s, e) => { if (e.Button != MouseButtons.Left) return; if (Visible) Hide(); else Open(); };
             timer.Tick += async (s, e) => await Poll();
             VisibleChanged += (s, e) => { timer.Enabled = Visible; foreach (var t in tiles) t.Restart(); }; // nothing is read while the window is hidden
-            alertTimer.Tick += (s, e) => CheckAlert();
+            alertTimer.Tick += (s, e) => CheckBattery();
             Load += (s, e) => Start();
         }
 
@@ -430,6 +438,7 @@ namespace XpsControl
             await Section("Modes", Page.Home, BuildModes);
             await Section("Battery", Page.Home, BuildCharge);
             await Section("Mode editor", Page.Modes, BuildEditor);
+            await Section("Automatic modes", Page.Modes, BuildAutomatic);
             await Section("Thermal mode", Page.Modes, BuildThermal);
             await Section("Display", Page.Display, async () => problems.AddRange(await BuildDisplay()));
             await Section("Power", Page.Power, BuildPower);
@@ -437,6 +446,7 @@ namespace XpsControl
             await Section("Presence", Page.Laptop, BuildPresence);
             await Section("Touchpad", Page.Laptop, BuildTouchpad);
             await Section("Wi-Fi", Page.Laptop, BuildWifi);
+            await Section("Updates", Page.System, BuildUpdates);
             await Section("Background software", Page.System, BuildSoftware);
             await Section("Windows suggestions", Page.System, BuildSuggestions);
             await Section("This app", Page.System, BuildApp);
@@ -610,7 +620,7 @@ namespace XpsControl
             }
             catch (Exception e) { error = error ?? e.Message; }
             if (error != null) Say(error, true);
-            if (alertTimer.Enabled) CheckAlert();
+            if (alertTimer.Enabled) CheckBattery();
         }
 
         void PowerChanged(object sender, PowerModeChangedEventArgs e)
@@ -730,16 +740,176 @@ namespace XpsControl
             AddSwitch("the charge alert", now, () => hw.GetOption("ChargeAlert") != null, on =>
             {
                 hw.SetOption("ChargeAlert", on ? "1" : null);
-                Invoke((Action)(() => alertTimer.Enabled = on));
+                Invoke((Action)(() => { alertOn = on; WatchBattery(); }));
             }, "No alert", "Alert at " + ChargeAlert.Level + "%");
-            alertTimer.Enabled = now;
+            alertOn = now; WatchBattery();
         }
 
-        void CheckAlert()
+        bool alertOn; int lowLimit; // 0: Quiet at low battery is off
+        readonly LowBattery low = new LowBattery();
+        ModeState beforeLow;
+
+        void WatchBattery() { alertTimer.Enabled = alertOn || lowLimit > 0; }
+
+        async void CheckBattery()
         {
-            float level = SystemInformation.PowerStatus.BatteryLifePercent;
-            if (level <= 1 && alert.Due((int)Math.Round(level * 100), hw.PluggedIn))
-                tray.ShowBalloonTip(10000, "Battery at " + Math.Round(level * 100) + "%", "You can unplug now. Stopping near 80% is easier on the battery.", ToolTipIcon.Info);
+            float part = SystemInformation.PowerStatus.BatteryLifePercent;
+            if (part > 1) return; // no battery, or Windows does not know
+            int level = (int)Math.Round(part * 100); bool pluggedIn = hw.PluggedIn;
+            if (alertOn && alert.Due(level, pluggedIn))
+                tray.ShowBalloonTip(10000, "Battery at " + level + "%", "You can unplug now. Stopping near 80% is easier on the battery.", ToolTipIcon.Info);
+            if (lowLimit > 0 && low.Due(level, pluggedIn, lowLimit))
+            {
+                beforeLow = await UseFor("Quiet", "Battery at " + level + "%");
+            }
+            else if (pluggedIn && beforeLow != null)
+            {
+                var old = beforeLow; beforeLow = null;
+                await PutBack("Quiet", old, "Plugged in, your earlier settings are back");
+            }
+        }
+
+        // ---- Modes page: automatic modes ----
+
+        List<AppRule> rules = new List<AppRule>();
+        FlowLayoutPanel ruleList;
+        FrontWindow front;
+        AppRule active; ModeState beforeApp;
+        Task starting = Task.FromResult(0);
+
+        /// <summary>Sets a mode without remembering it as the owner's choice. Gives the settings from before, or null if nothing changed.</summary>
+        async Task<ModeState> UseFor(string mode, string why)
+        {
+            try
+            {
+                var old = await Run(() =>
+                {
+                    var now = Profile.Read(hw); var p = Profile.Named(mode);
+                    if (Profile.Match(now) == p) return null;
+                    p.Apply(hw);
+                    return now;
+                });
+                if (old != null) { popup.Say(mode, why); await RefreshModes(); }
+                return old;
+            }
+            catch (Exception e) { Say(e.Message, true); return null; }
+        }
+
+        /// <summary>Undoes UseFor, unless the owner or the charger has changed the mode since.</summary>
+        async Task PutBack(string mode, ModeState old, string why)
+        {
+            try
+            {
+                if (!await Run(() => { if (Profile.Match(Profile.Read(hw)) != Profile.Named(mode)) return false; Profile.Restore(hw, old); return true; })) return;
+                await RefreshModes();
+                popup.Say(modeRow == null || Profile.Match(old) == null ? "Your own mix" : Profile.Match(old).Name, why);
+            }
+            catch (Exception e) { Say(e.Message, true); }
+        }
+
+        void FrontChanged(string program, int id)
+        {
+            var rule = active != null ? null : AppRule.For(rules, program);
+            if (rule == null) return;
+            active = rule;
+            starting = BeginApp(rule);
+            try { Follow(System.Diagnostics.Process.GetProcessById(id)); }
+            catch (Exception) { EndApp(); } // it has closed again, or Windows protects it
+        }
+
+        async Task BeginApp(AppRule rule) { beforeApp = await UseFor(rule.Mode, rule.Program + " is open"); }
+
+        void Follow(System.Diagnostics.Process p)
+        {
+            p.EnableRaisingEvents = true;
+            p.Exited += (s, e) => { try { BeginInvoke((Action)EndApp); } catch (InvalidOperationException) { } }; // this app is closing too
+        }
+
+        async void EndApp()
+        {
+            await starting;
+            var rule = active;
+            if (rule == null) return;
+            var same = System.Diagnostics.Process.GetProcessesByName(System.IO.Path.GetFileNameWithoutExtension(rule.Program)).FirstOrDefault();
+            if (same != null) try { Follow(same); return; } catch (Exception) { } // many apps run as several programs
+            var old = beforeApp; active = null; beforeApp = null;
+            if (old != null) await PutBack(rule.Mode, old, rule.Program + " has closed");
+        }
+
+        async Task BuildAutomatic()
+        {
+            var saved = await Run(() => new[] { hw.GetOption("AppModes"), hw.GetOption("LowBattery") });
+            Heading("While an app is open");
+            Note("Switches when its window comes to the front, and back when the app closes.").Margin = new Padding(0, 0, 0, S(4));
+            ruleList = Column(Padding.Empty);
+            into.Controls.Add(ruleList);
+            AddRow(new[] { Choice(true, "Add an app…") }, v => ChooseApp());
+            Heading("Quiet when the battery is low");
+            int.TryParse(saved[1], out lowLimit);
+            if (lowLimit < 0 || lowLimit > 95) lowLimit = 0;
+            ChoiceRow<int> row = null;
+            row = AddRow(new[] { Choice(0, "Off"), Choice(20, "At 20%"), Choice(30, "At 30%"), Choice(50, "At 50%") }, v => Apply("Saving", () => hw.SetOption("LowBattery", v == 0 ? null : v.ToString(CultureInfo.InvariantCulture)), () =>
+            {
+                lowLimit = v; row.Select(v); WatchBattery();
+                if (v > 0) CheckBattery();
+                return Task.FromResult(0);
+            }, v == 0 ? "Quiet at low battery is off." : "Quiet starts at " + v + "%."));
+            row.Select(lowLimit);
+            WatchBattery();
+            UseRules(AppRule.Parse(saved[0]));
+        }
+
+        void UseRules(List<AppRule> now)
+        {
+            rules = now;
+            if (rules.Count > 0 && front == null) front = new FrontWindow(FrontChanged);
+            if (rules.Count == 0 && front != null) { front.Dispose(); front = null; }
+            Fill(ruleList, () =>
+            {
+                foreach (var each in rules)
+                {
+                    var r = each;
+                    AddLabel(r.Program, theme.Muted, 4);
+                    AddRow(Profile.All.Select(p => Choice(p.Name, p.Name)).Concat(new[] { Choice("", "Remove") }), mode => SaveRules(mode == "" ? rules.Where(x => x != r).ToList() : rules.Select(x => x == r ? new AppRule { Program = r.Program, Mode = mode } : x).ToList())).Select(r.Mode);
+                }
+            });
+        }
+
+        void SaveRules(List<AppRule> now)
+        {
+            Apply("Saving", () => hw.SetOption("AppModes", now.Count == 0 ? null : AppRule.Save(now)), () => { UseRules(now); return Task.FromResult(0); }, "Automatic modes are saved.");
+        }
+
+        /// <summary>Replaces what a list shows.</summary>
+        void Fill(FlowLayoutPanel list, Action add)
+        {
+            var before = into;
+            list.SuspendLayout();
+            foreach (var c in list.Controls.Cast<Control>().ToList()) c.Dispose();
+            into = list;
+            try { add(); } finally { into = before; list.ResumeLayout(); Fit(); }
+        }
+
+        /// <summary>A menu of the apps with a window now, and a way to pick any other.</summary>
+        void ChooseApp()
+        {
+            var menu = new ContextMenuStrip();
+            var open = System.Diagnostics.Process.GetProcesses().Where(p => p.MainWindowHandle != IntPtr.Zero && p.MainWindowTitle != "" && p.Id != System.Diagnostics.Process.GetCurrentProcess().Id)
+                .Select(p => p.ProcessName + ".exe").Distinct(StringComparer.OrdinalIgnoreCase).Where(n => !string.Equals(n, "ApplicationFrameHost.exe", StringComparison.OrdinalIgnoreCase)); // the frame that all store apps share
+            foreach (string each in open.OrderBy(n => n, StringComparer.CurrentCultureIgnoreCase)) { string name = each; menu.Items.Add(name.Replace("&", "&&"), null, (s, e) => AddRule(name)); }
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("Another program…", null, (s, e) =>
+            {
+                using (var d = new OpenFileDialog { Filter = "Programs|*.exe", Title = "Choose a program" })
+                    if (d.ShowDialog(this) == DialogResult.OK) AddRule(System.IO.Path.GetFileName(d.FileName));
+            });
+            menu.Show(Cursor.Position);
+        }
+
+        void AddRule(string program)
+        {
+            if (AppRule.For(rules, program) != null) { Say(program + " is already in the list.", true); return; }
+            SaveRules(rules.Concat(new[] { new AppRule { Program = program, Mode = "Turbo" } }).ToList());
         }
 
         // ---- Display page ----
@@ -1008,6 +1178,61 @@ namespace XpsControl
 
         // ---- System page ----
 
+        FlowLayoutPanel updateList;
+        bool checking;
+
+        Task BuildUpdates()
+        {
+            Heading("Updates");
+            Note("Looks in Dell's list for this model and in Windows Update. It goes online only when you click, and installs nothing.").Margin = new Padding(0, 0, 0, S(4));
+            AddRow(new[] { Choice(true, "Check for updates") }, v => CheckUpdates());
+            updateList = Column(Padding.Empty);
+            into.Controls.Add(updateList);
+            return Task.FromResult(0);
+        }
+
+        async void CheckUpdates()
+        {
+            if (checking) return;
+            checking = true;
+            Say("Asking Dell and Windows Update. This can take a minute…", false);
+            try
+            {
+                var found = await Task.Run((Func<UpdateList>)hw.CheckUpdates); // not through the gate: it is slow, and the other controls should keep working
+                Fill(updateList, () =>
+                {
+                    if (found.Compared > 0) Note("Compared " + found.Compared + " of Dell's packages with this laptop.");
+                    if (found.Items.Count == 0 && found.Problems.Count == 0) Note("Everything found is up to date.");
+                    foreach (var each in found.Items)
+                    {
+                        var u = each; string details = u.Details();
+                        AddLabel(u.Name, theme.Text, 6).Margin = new Padding(0, S(6), 0, 0);
+                        if (details != "") AddLabel(details, theme.Muted);
+                        if (u.Page != null) AddRow(new[] { Choice(u.Page, "Open Dell's page for it") }, OpenSite);
+                    }
+                    if (found.Items.Any(u => u.Page == null)) AddRow(new[] { Choice("ms-settings:windowsupdate", "Open Windows Update") }, OpenWindows);
+                });
+                int n = found.Items.Count;
+                Say(found.Problems.Count > 0 ? string.Join("\n", found.Problems) : n == 0 ? "Up to date." : n + (n == 1 ? " update" : " updates") + " available.", found.Problems.Count > 0);
+            }
+            catch (Exception e) { Say(e.Message, true); }
+            finally { checking = false; }
+        }
+
+        /// <summary>Opens a web page through the desktop, so that the browser does not get this app's admin rights.</summary>
+        void OpenSite(string address)
+        {
+            try
+            {
+                const int Desktop = 0, DesktopWindow = 8, NeedDispatch = 1;
+                dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("Shell.Application", true));
+                object none = null; int window = 0;
+                dynamic desktop = shell.Windows().FindWindowSW(Desktop, ref none, DesktopWindow, ref window, NeedDispatch);
+                desktop.Document.Application.ShellExecute(address);
+            }
+            catch (Exception e) { Say("The page could not be opened: " + e.Message, true); }
+        }
+
         async Task BuildSuggestions()
         {
             var now = await Run(hw.ReadSuggestions);
@@ -1055,33 +1280,80 @@ namespace XpsControl
         [DllImport("user32.dll")] static extern bool RegisterHotKey(IntPtr window, int id, uint modifiers, uint key);
         [DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr window, int id);
 
-        /// <summary>Ctrl+Alt+P. Windows only accepts this from the window's own thread.</summary>
-        void ListenForShortcut(bool on)
+        /// <summary>Ctrl+Alt and a letter, once the owner has turned it on.</summary>
+        class Hotkey { public int Id; public string Option, Label; public Keys Key; public Action Do; }
+        List<Hotkey> hotkeys = new List<Hotkey>();
+
+        /// <summary>Windows only accepts this from the window's own thread.</summary>
+        void Listen(Hotkey h, bool on)
         {
             const uint Alt = 1, Ctrl = 2, NoRepeat = 0x4000;
-            UnregisterHotKey(Handle, 1);
-            if (on && !RegisterHotKey(Handle, 1, Alt | Ctrl | NoRepeat, (uint)Keys.P)) throw new HardwareException("Another program already uses Ctrl+Alt+P.");
+            UnregisterHotKey(Handle, h.Id);
+            if (on && !RegisterHotKey(Handle, h.Id, Alt | Ctrl | NoRepeat, (uint)h.Key)) throw new HardwareException("Another program already uses Ctrl+Alt+" + h.Key + ".");
         }
 
         protected override void WndProc(ref Message m)
         {
-            if (m.Msg == 0x312) SwitchFromOutside(() => Profile.After(Profile.Match(Profile.Read(hw)))); // WM_HOTKEY
+            if (m.Msg == 0x312) { int id = m.WParam.ToInt32(); foreach (var h in hotkeys.Where(h => h.Id == id)) h.Do(); } // WM_HOTKEY
             base.WndProc(ref m);
+        }
+
+        /// <summary>A change from the keyboard, announced on screen because the window may be hidden.</summary>
+        async void FromKeyboard(Func<KeyValuePair<string, string>> change, Func<Task> refresh)
+        {
+            KeyValuePair<string, string> said;
+            try { said = await Run(change); await refresh(); } catch (Exception e) { said = Choice("XPS Control", e.Message); }
+            popup.Say(said.Key, said.Value);
+        }
+
+        void NextRate()
+        {
+            FromKeyboard(() =>
+            {
+                var s = hw.ReadRefresh();
+                if (s == null) throw new HardwareException("The screen has only one refresh rate.");
+                int everyday = RefreshRules.Everyday(s.Rates), hz = s.Current == s.Rates.Max() ? everyday : s.Rates.Max();
+                hw.SetRefresh(hz);
+                return Choice(hz + " Hz", "Screen refresh rate");
+            }, RefreshModes);
+        }
+
+        void SwitchMicrophone()
+        {
+            FromKeyboard(() =>
+            {
+                var s = hw.ReadSound();
+                if (s == null || s.Microphone == null) throw new HardwareException("Windows found no microphone.");
+                bool mute = !s.MicrophoneMuted;
+                hw.SetMute(true, mute);
+                return Choice(mute ? "Microphone off" : "Microphone on", mute ? "Nobody can hear you" : "Others can hear you");
+            }, RefreshSound);
         }
 
         async Task BuildApp()
         {
-            bool auto = await Run(hw.ReadAutostart), keys = await Run(() => hw.GetOption("Shortcut")) != null;
+            bool auto = await Run(hw.ReadAutostart);
             Heading("Start with Windows");
             Note("Installs this version in Program Files and starts it in the tray. After an update, click On again.").Margin = new Padding(0, 0, 0, S(4));
             AddSwitch("starting with Windows", auto, hw.ReadAutostart, hw.SetAutostart);
-            Heading("Ctrl+Alt+P for the next mode");
-            AddSwitch("the shortcut", keys, () => hw.GetOption("Shortcut") != null, on =>
+            Heading("Keyboard shortcuts");
+            hotkeys = new List<Hotkey>
             {
-                Invoke((Action)(() => ListenForShortcut(on)));
-                hw.SetOption("Shortcut", on ? "1" : null);
-            });
-            if (keys) ListenForShortcut(true);
+                new Hotkey { Id = 1, Option = "Shortcut", Label = "Next mode: Ctrl+Alt+P", Key = Keys.P, Do = () => SwitchFromOutside(() => Profile.After(Profile.Match(Profile.Read(hw)))) },
+                new Hotkey { Id = 2, Option = "Shortcut rate", Label = "Refresh rate: Ctrl+Alt+R", Key = Keys.R, Do = NextRate },
+                new Hotkey { Id = 3, Option = "Shortcut microphone", Label = "Microphone on or off: Ctrl+Alt+M", Key = Keys.M, Do = SwitchMicrophone },
+                new Hotkey { Id = 4, Option = "Shortcut window", Label = "Open or hide this window: Ctrl+Alt+X", Key = Keys.X, Do = () => { if (Visible) Hide(); else Open(); } }
+            };
+            var problems = new List<string>();
+            foreach (var each in hotkeys)
+            {
+                var h = each; ChoiceRow<bool> row = null;
+                row = AddToggle(h.Label, on => { Invoke((Action)(() => Listen(h, on))); hw.SetOption(h.Option, on ? "1" : null); }, async () => row.Select(await Run(() => hw.GetOption(h.Option)) != null));
+                bool now = await Run(() => hw.GetOption(h.Option)) != null;
+                row.Select(now);
+                if (now) try { Listen(h, true); } catch (HardwareException e) { problems.Add(e.Message); }
+            }
+            if (problems.Count > 0) throw new HardwareException(string.Join(" ", problems));
         }
 
         /// <summary>Things this app leaves to the BIOS and to Windows, one click away.</summary>
@@ -1185,7 +1457,8 @@ namespace XpsControl
         {
             if (!exiting && e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; Hide(); return; }
             SystemEvents.PowerModeChanged -= PowerChanged;
-            UnregisterHotKey(Handle, 1);
+            foreach (var h in hotkeys) UnregisterHotKey(Handle, h.Id);
+            if (front != null) front.Dispose();
             alertTimer.Stop(); timer.Stop(); popup.Dispose(); tray.Visible = false; tray.Dispose();
             base.OnFormClosing(e);
         }

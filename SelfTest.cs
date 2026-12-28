@@ -131,6 +131,36 @@ namespace XpsControl
             string programs = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
             Check("only the group's own programs are ended", SoftwareGroup.Dell.Owns(programs + @"\Dell\TechHub\Dell.TechHub.exe") && !SoftwareGroup.Dell.Owns(programs + @"\DellFake\x.exe") && !SoftwareGroup.Dell.Owns(@"C:\Users\x\Dell\a.exe") && !SoftwareGroup.Dell.Owns(null) &&
                 SoftwareGroup.Intel.Owns(programs + @"\WindowsApps\AppUp.IntelArcSoftware_1_x64__8j3eq9eme6ctt\a.exe") && !SoftwareGroup.Intel.Owns(programs + @"\Intel\a.exe"));
+            Check("versions compared as numbers", Versions.Newer("1.10.0", "1.9.9") && Versions.Newer("03.04.1007.0", "3.4.1005.0") && !Versions.Newer("01.02", "1.2.0.0") && !Versions.Newer("1868.2621x", "1") && !Versions.Newer("2", null));
+            Func<string, System.Xml.XmlDocument> xml = text => { var d = new System.Xml.XmlDocument(); d.LoadXml(text); return d; };
+            var index = xml("<M xmlns='openmanage/cm/dm'><GroupManifest><Model systemID='0AAA'/><ManifestInformation path='A/1/a.cab'><Hash algorithm='SHA256'>11</Hash></ManifestInformation></GroupManifest>" +
+                "<GroupManifest><Model systemID='0E53'/><ManifestInformation path='B/1/b_0E53.cab'><Hash algorithm='MD5'>00</Hash><Hash algorithm='SHA256'>22</Hash></ManifestInformation></GroupManifest><GroupManifest><Model systemID='0BAD'/><ManifestInformation path='//elsewhere.example/x.cab'><Hash algorithm='SHA256'>33</Hash></ManifestInformation></GroupManifest></M>");
+            string where, sum;
+            Check("model found in Dell's index", DellCatalog.Find(index, "0e53", out where, out sum) && where == "B/1/b_0E53.cab" && sum == "22" && !DellCatalog.Find(index, "", out where, out sum) && !DellCatalog.Find(index, "0BAD", out where, out sum));
+            Func<string, string, string, string, string, string> package = (kind, id, day, version, devices) => "<SoftwareComponent releaseID='" + id + "' releaseDate='" + day + "' vendorVersion='" + version + "' size='2097152'><Name><Display>" + kind + " " + id + "</Display></Name><ComponentType value='" + kind + "'/><SupportedDCHDevices>" + devices + "</SupportedDCHDevices></SoftwareComponent>";
+            var dell = xml("<M xmlns='openmanage/cm/dm'>" + package("BIOS", "BBBB1", "June 15, 2026", "1.6.0", "") + package("BIOS", "BBBB2", "July 28, 2026", "1.7.0", "") +
+                package("DRVR", "WWWW1", "June 15, 2026", "2.0", "<Device version='2.0'><PCIInfo vendorID='8086' deviceID='4D40' subDeviceID='4314' subVendorID='8086'/></Device>") +
+                package("DRVR", "WWWW2", "September 11, 2026", "3.0", "<Device version='3.0'><PCIInfo vendorID='8086' deviceID='4D40' subDeviceID='4314' subVendorID='8086'/></Device>") +
+                package("DRVR", "CCCC1", "June 15, 2026", "9", @"<Device version='1.0'><Generic>ACPI\Same</Generic></Device><Device version='1.1'><Generic>ACPI\Same</Generic></Device>") +
+                package("DRVR", "XXXX1", "June 15, 2026", "9.0", @"<Device version='9.0'><Generic>ACPI\Absent</Generic></Device>") + package("FRMW", "FFFF1", "June 15, 2026", "9.0", "") + "</M>");
+            var have = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { { @"PCI\VEN_8086&DEV_4D40&SUBSYS_43148086", "1.0" }, { @"ACPI\SAME", "1.1" } };
+            int counted;
+            var offers = DellCatalog.Compare(dell, have, "1.6.0", out counted);
+            Check("only newer packages, newest once", offers.Count == 2 && counted == 4 && offers[0].Offered == "3.0" && offers[0].Installed == "1.0" && offers[0].Page.EndsWith("?driverid=WWWW2") && offers[1].Offered == "1.7.0" && offers[1].Megabytes == 2);
+            Check("nothing offered when up to date", DellCatalog.Compare(dell, new Dictionary<string, string>(), "1.7.0", out counted).Count == 0);
+            Check("only Dell's signature counts", DellCatalog.IsDell("CN=Dell Technologies Inc., OU=DUP, O=Dell Technologies Inc., C=US") && !DellCatalog.IsDell("CN=Dell Technologies Inc., O=Somebody, C=US") && !DellCatalog.IsDell(null));
+            var firmware = new UpdateItem { Name = "Dell,Inc. Firmware Driver Update (0.1.6.1)" }; var other = new UpdateItem { Name = "Apple, Inc. USBDevice Driver Update (552.0.0.0)" };
+            WindowsUpdates.Describe(firmware, @"UEFI\RES_{X}", "0.1.6.0", "1.6.0"); WindowsUpdates.Describe(other, @"USB\X", null, "1.6.0");
+            Check("BIOS recognised in Windows Update", firmware.Name == "BIOS" && firmware.Installed == "1.6.0" && firmware.Offered == "1.6.1" && other.Name == "Apple, Inc. USBDevice" && other.Offered == "552.0.0.0" && other.Installed == null);
+            var appRules = AppRule.Parse("game.exe|Turbo\nGAME.EXE|Quiet\nx.exe|Nonsense\n|Quiet\nbad");
+            Check("app rules round trip", appRules.Count == 1 && AppRule.For(appRules, "Game.exe").Mode == "Turbo" && AppRule.For(appRules, "other.exe") == null && AppRule.Save(appRules) == "game.exe|Turbo" && AppRule.Parse(null).Count == 0);
+            var weak = new LowBattery();
+            Check("low battery acts once per charge", !weak.Due(40, false, 30) && weak.Due(30, false, 30) && !weak.Due(29, false, 30) && !weak.Due(33, false, 30) && !weak.Due(28, false, 30) && !weak.Due(28, true, 30) && weak.Due(28, false, 30));
+            var pretend = new DemoHardware(true); pretend.SetBoost(false); pretend.SetRefresh(48);
+            var mine = Profile.Read(pretend);
+            Profile.Named("Turbo").Apply(pretend); bool turbo = pretend.ReadRefresh().Current == 120 && pretend.ReadBoost() == true;
+            Profile.Restore(pretend, mine);
+            Check("own mix comes back after an app closes", turbo && Profile.Match(mine) == null && pretend.ReadBoost() == false && pretend.ReadRefresh().Current == 48 && pretend.ReadPowerMode() == mine.Power);
             // Walk every limit to every other, checking each intermediate state Dell would see.
             bool legal = true;
             for (int from = 55; from <= 100; from++)

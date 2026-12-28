@@ -12,7 +12,7 @@ using Microsoft.Win32;
 
 namespace XpsControl
 {
-    static class App { public const string Version = "0.7.0"; }
+    static class App { public const string Version = "0.8.0"; }
 
     /// <summary>A failure whose message is fit to show to the user.</summary>
     class HardwareException : Exception { public HardwareException(string m) : base(m) { } }
@@ -110,6 +110,7 @@ namespace XpsControl
         SoftwareState ReadSoftware(SoftwareGroup g); // null: none installed
         void PauseSoftware(SoftwareGroup g);
         void RestoreSoftware(SoftwareGroup g);
+        UpdateList CheckUpdates();          // goes online, so only when the owner asks
         string Report();
     }
 
@@ -352,6 +353,14 @@ namespace XpsControl
             Try(() => { if (hw.ReadBoost() != null) hw.SetBoost(Boost); });
             Try(() => { int? hz = RateFor(hw.ReadRefresh()); if (hz != null) hw.SetRefresh(hz.Value); });
             if (problems.Count > 0) throw new HardwareException(Name + " mode is only partly set. " + string.Join(" ", problems));
+        }
+
+        /// <summary>Puts back settings read earlier, also when they were the owner's own mix.</summary>
+        public static void Restore(IHardware hw, ModeState s)
+        {
+            new Profile { Name = "The earlier", Power = s.Power, Boost = s.Boost == true, Screen = ScreenRate.Keep }.Apply(hw);
+            var now = hw.ReadRefresh();
+            if (now != null && !now.Managed && s.Screen != null && !s.Screen.Managed && now.Current != s.Screen.Current) hw.SetRefresh(s.Screen.Current);
         }
     }
 
@@ -1722,6 +1731,43 @@ namespace XpsControl
             if (problems.Count > 0) throw new HardwareException("Restored, but these start only after a restart: " + string.Join("; ", problems));
         }
 
+        // ---- Updates ----
+
+        /// <summary>Hardware ID to driver version, for every device that is present. The lowest version where several share an ID.</summary>
+        static Dictionary<string, string> InstalledDrivers()
+        {
+            var versions = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var d in Query(@"root\cimv2", "SELECT DeviceID, DriverVersion FROM Win32_PnPSignedDriver"))
+                if (d["DeviceID"] is string && d["DriverVersion"] is string) versions[(string)d["DeviceID"]] = (string)d["DriverVersion"];
+            var found = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var d in Query(@"root\cimv2", "SELECT DeviceID, HardwareID, CompatibleID FROM Win32_PnPEntity"))
+            {
+                string v;
+                if (!(d["DeviceID"] is string) || !versions.TryGetValue((string)d["DeviceID"], out v)) continue;
+                foreach (string id in (d["HardwareID"] as string[] ?? new string[0]).Concat(d["CompatibleID"] as string[] ?? new string[0]).Where(id => id != null))
+                    if (!found.ContainsKey(id) || Versions.Newer(found[id], v)) found[id] = v;
+            }
+            return found;
+        }
+
+        public UpdateList CheckUpdates()
+        {
+            var all = new UpdateList();
+            var installed = InstalledDrivers();
+            string bios = (Query(@"root\cimv2", "SELECT SMBIOSBIOSVersion FROM Win32_BIOS")[0]["SMBIOSBIOSVersion"] as string ?? "").Trim();
+            var windows = System.Threading.Tasks.Task.Run(() => WindowsUpdates.Search(installed, bios));
+            if (isDell)
+                try
+                {
+                    string model = Get(Query(@"root\cimv2", "SELECT SystemSKUNumber FROM Win32_ComputerSystem").FirstOrDefault(), "SystemSKUNumber") as string ?? "";
+                    all.Items.AddRange(DellCatalog.Check(model.Trim(), installed, bios, out all.Compared));
+                }
+                catch (Exception e) { all.Problems.Add("Dell: " + e.Message); }
+            try { all.Items.AddRange(windows.Result); }
+            catch (AggregateException e) { all.Problems.Add("Windows Update: " + e.GetBaseException().Message.Trim()); }
+            return all;
+        }
+
         // ---- Report (reads only) ----
 
         public string Report()
@@ -1905,6 +1951,14 @@ namespace XpsControl
             Func<double, double, double, double> wave = (middle, swing, pace) => middle + swing * Math.Sin(step / pace) + swing / 3 * Math.Sin(step / 1.3);
             step++;
             return new LiveState { Cpu = wave(28, 16, 4), Ghz = boost ? 3.4 : 1.8, Gpu = wave(12, 7, 6), Temperature = Math.Round(wave(46, 4, 9)), Watts = -wave(7.4, 2, 5), Memory = wave(9.1, 0.3, 8), MemoryTotal = 15.6, Mbps = wave(40, 28, 3), Fan = locked ? (double?)Math.Round(Math.Max(0, wave(1800, 2200, 5))) : null };
+        }
+        public UpdateList CheckUpdates()
+        {
+            Wait();
+            var all = new UpdateList { Compared = 9 };
+            all.Items.Add(new UpdateItem { Name = "Demo Wi-Fi Driver", Installed = "24.50.0.4", Offered = "24.70.0.3", Date = new DateTime(2026, 9, 11), Megabytes = 19, Page = "https://www.dell.com/support/home/drivers/driversdetails" });
+            all.Items.Add(new UpdateItem { Name = "BIOS", Installed = "1.6.0", Offered = "1.6.1", Date = new DateTime(2026, 7, 16) });
+            return all;
         }
         public int? ReadBrightness() { return brightness; }
         public void SetBrightness(int percent) { Wait(); brightness = percent; }

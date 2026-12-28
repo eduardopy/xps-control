@@ -1,10 +1,10 @@
-# XPS Control 0.7.0
+# XPS Control 0.8.0
 
 A small tray app for Dell laptops that puts the useful controls in one compact window: Quiet, Balanced and Turbo modes
 that you can edit, refresh rate, display profiles, brightness, live graphs and fan speed, sleep and lid settings, presence sensing,
-touchpad, sound, picture settings, Wi-Fi band, an 80% charge alert, Windows' suggestions and pausing Dell's and Intel's background software. Dell thermal modes and charge limits appear on laptops that offer them.
-One exe of about 200 KB. It uses .NET Framework 4.8, which Windows 11 already includes. No service, no updater,
-no network access, and no polling while the window is hidden. The live graphs stay in memory and are never sent anywhere.
+touchpad, sound, picture settings, Wi-Fi band, an 80% charge alert, automatic modes, an update check, Windows' suggestions and pausing Dell's and Intel's background software. Dell thermal modes and charge limits appear on laptops that offer them.
+One exe of about 280 KB. It uses .NET Framework 4.8, which Windows 11 already includes. No service, and no
+network access unless you click Check for updates. While the window is hidden it checks only the battery level, once a minute, and only if you turned on the charge alert or Quiet at low battery. The live graphs stay in memory and are never sent anywhere.
 
 **Status:** modes, refresh rate, display, power, presence, touchpad, sound and Intel settings, and pausing software, were tested on an XPS 13
 DX13260. The Wi-Fi band, starting with Windows and following the charger were tested only with a simulated laptop.
@@ -62,6 +62,9 @@ source stays within C# 5. With the .NET SDK, `dotnet build -c Release` works too
 - Fan speed: a read-only call to Dell's diagnostics (`LegacyDiags`).
 - Wi-Fi band: the card's own Preferred Band setting, through Windows' `Set-NetAdapterAdvancedProperty`.
 - Start with Windows: a copy in `C:\Program Files\XPS Control` and a scheduled task named XPS Control.
+- Updates: Dell's public list for the model from `downloads.dell.com`, checked for Dell's signature, and a Windows Update search. Nothing is installed
+  and no service tag is sent.
+- Automatic modes: Windows tells the app which program's window came to the front. Your list is kept in `HKLM\SOFTWARE\XpsControl`.
 - BIOS menu: `shutdown /r /fw`. It changes no BIOS setting.
 - Dynamic refresh rate: Windows' `SetDisplayConfig` (Windows 11). Sound: Windows' Core Audio.
 - Dell's software: four services are stopped and disabled, and the programs they left running are ended. Their old settings are kept in
