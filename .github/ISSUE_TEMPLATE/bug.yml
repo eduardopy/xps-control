@@ -18,7 +18,7 @@ body:
     attributes:
       label: XPS Control and Windows versions
       description: Include the BIOS version if known.
-      placeholder: XPS Control 0.12.1, Windows 11 25H2, BIOS 1.6.0
+      placeholder: XPS Control 0.13.0, Windows 11 25H2, BIOS 1.6.0
     validations:
       required: true
   - type: textarea

@@ -15,6 +15,13 @@ namespace XpsControl
     /// <summary>What the battery gave on one day, in Wh. Asleep also covers the time the laptop was off.</summary>
     class BatteryDay { public DateTime Day; public double Used, Asleep; }
 
+    class SleepGap
+    {
+        public DateTime Start;
+        public double Hours, Wh;
+        public DateTime End { get { return Start.AddHours(Hours); } }
+    }
+
     /// <summary>Windows' own battery report: the last days, how fast the battery drains, and its health.</summary>
     class BatteryHistory
     {
@@ -22,6 +29,29 @@ namespace XpsControl
         public int Cycles;
         public double Used, UsedHours, Asleep, AsleepHours;
         public double Uncounted; // Wh that went around restarts, with times that cannot be right
+        public readonly List<SleepGap> Gaps = new List<SleepGap>();
+        public IEnumerable<SleepGap> LongGaps { get { return Gaps.Where(g => g.Hours >= 1).OrderByDescending(g => g.Start); } }
+
+        // Join adjacent idle states only. Active time, plug events, missing data and clock jumps break a run.
+        bool AddGap(XmlElement e, XmlElement next, DateTime start, double hours, double wh, bool adjacent)
+        {
+            DateTime end;
+            double discharge;
+            if (hours <= 0 || hours > 168 || !double.TryParse(e.GetAttribute("Discharge"), out discharge)
+                || double.IsNaN(discharge) || double.IsInfinity(discharge) || (Full > 0 && wh > Full)
+                || !DateTime.TryParse(next.GetAttribute("LocalTimestamp"), CultureInfo.InvariantCulture, DateTimeStyles.None, out end)
+                || end <= start || Math.Abs((end - start).TotalHours - hours) > 1.0 / 60) return false;
+            var last = Gaps.LastOrDefault();
+            if (adjacent && last != null && Math.Abs((start - last.End).TotalSeconds) <= 60)
+            {
+                if (Full > 0 && last.Wh + wh > Full) return false;
+                last.Wh += wh;
+                last.Hours += hours;
+            }
+            else Gaps.Add(new SleepGap { Start = start, Hours = hours, Wh = wh });
+            return true;
+        }
+
         public readonly List<BatteryDay> Days = new List<BatteryDay>();
 
         /// <summary>Average draw in use; null until half an hour on battery makes it worth showing.</summary>
@@ -41,6 +71,7 @@ namespace XpsControl
             var h = new BatteryHistory { Design = Child(battery, "DesignCapacity") / 1000, Full = Child(battery, "FullChargeCapacity") / 1000, Cycles = (int)Child(battery, "CycleCount") };
             for (int i = days - 1; i >= 0; i--) h.Days.Add(new BatteryDay { Day = today.Date.AddDays(-i) });
             var entries = report.GetElementsByTagName("UsageEntry").OfType<XmlElement>().ToList();
+            int lastIdle = -2;
             for (int i = 0; i < entries.Count; i++)
             {
                 var e = entries[i]; string kind = e.GetAttribute("EntryType");
@@ -50,11 +81,19 @@ namespace XpsControl
                 if (e.GetAttribute("Ac") != "0" || !DateTime.TryParse(e.GetAttribute("LocalTimestamp"), CultureInfo.InvariantCulture, DateTimeStyles.None, out when)) continue;
                 var day = h.Days.FirstOrDefault(d => d.Day == when.Date);
                 double wh = Number(e, "Discharge") / 1000, hours = Number(e, "Duration") / TimeSpan.TicksPerHour;
+                if (double.IsNaN(wh) || double.IsInfinity(wh) || double.IsNaN(hours) || hours < 0) continue;
                 if (day == null || wh < 0) continue; // below 0: it was charged meanwhile
                 // Around a restart or a change of the clock, Windows writes absurd times, or a "sleep" that takes more than full use does.
                 if (hours > 24 * days || (kind != "Active" && hours > 1 / 12.0 && wh / hours > 15)) { h.Uncounted += wh; continue; }
                 if (kind == "Active") { day.Used += wh; h.Used += wh; h.UsedHours += hours; }
-                else { day.Asleep += wh; h.Asleep += wh; h.AsleepHours += hours; }
+                else
+                {
+                    day.Asleep += wh; h.Asleep += wh; h.AsleepHours += hours;
+                    if (kind == "Suspend" || kind == "ConnectedStandby" || kind == "ModernStandby" || kind == "Hibernate")
+                    {
+                        if (h.AddGap(e, entries[i + 1], when, hours, wh, lastIdle == i - 1)) lastIdle = i;
+                    }
+                }
             }
             return h;
         }

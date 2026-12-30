@@ -1,11 +1,11 @@
 // Everything in the preview is a capture from DemoHardware. It never reads the device.
 const pages = [
   ['Home', 'Live readings, power modes, CPU boost and refresh rate'],
-  ['Battery', 'Battery life, health, charging alert and sleep settings'],
+  ['Battery', 'Battery life, health, overnight drain and sleep settings'],
   ['Display', 'Display profiles, brightness and Intel picture settings'],
   ['Devices', 'Sound, microphone and touchpad controls'],
   ['Apps', 'Background software, update checks and startup apps'],
-  ['Settings', 'Mode editor, charger preferences and startup settings']
+  ['Settings', 'Restore settings, mode editor and charger preferences']
 ];
 const byId = id => document.getElementById(id);
 const screenImage = byId('screen');
@@ -86,8 +86,8 @@ picker.onchange = async () => {
   result.className = 'bad';
   result.textContent = '';
   if (!file) return;
-  if (file.size !== 347136) {
-    result.textContent = 'Different file size. This is not the published v0.12.1 build.';
+  if (file.size !== 374784) {
+    result.textContent = 'Different file size. This is not the published v0.13.0 build.';
     return;
   }
   try {
@@ -96,7 +96,7 @@ picker.onchange = async () => {
     const digest = Array.from(new Uint8Array(bytes), x => x.toString(16).padStart(2, '0')).join('');
     if (digest === byId('hash').textContent.trim()) {
       result.className = '';
-      result.textContent = 'SHA-256 matches the published v0.12.1 build.';
+      result.textContent = 'SHA-256 matches the published v0.13.0 build.';
     } else {
       result.textContent = 'Checksum mismatch. Do not run this file.';
     }

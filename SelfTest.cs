@@ -220,7 +220,80 @@ namespace XpsControl
                     legal &= start >= 50 && start <= 95 && stop - start >= 5;
                 }
             Check("charge limits legal at every step", legal);
+            CheckNewFeatures(Check);
             return failed;
+        }
+
+        static void CheckNewFeatures(Action<string, bool> check)
+        {
+            check("ordinary sign-in task", Autostart.Xml("user", "x").Contains("<RunLevel>LeastPrivilege</RunLevel>"));
+            var request = new[] { Admin.Switch, "firmware", "owner" };
+            check("admin windows need same account and elevation", Admin.Allowed(request, "owner", true)
+                && !Admin.Allowed(request, "other", true) && !Admin.Allowed(request, "owner", false));
+            check("unknown actions and additional arguments refused", !Admin.Allowed(new[] { Admin.Switch, "write", "owner" }, "owner", true)
+                && !Admin.Allowed(request.Concat(new[] { "--tray" }).ToArray(), "owner", true));
+
+            var hw = new DemoHardware(true);
+            check("clean machine has no defaults to push", Originals.Review(hw).Count == 0);
+            Originals.Rate(hw, 120);
+            Originals.Rate(hw, 75);
+            Originals.Boost(hw, false);
+            Originals.Power(hw, PowerModes.Efficiency);
+            Originals.SetPlan(hw, PlanSetting.Cooling, true, 0);
+            hw.SetOption(Profile.Slot(false), "Quiet");
+            var saved = Originals.Review(hw);
+            check("only changed settings appear", saved.Count == 4 && saved.All(x => x.Eligible));
+            hw.Charger = true;
+            check("power overlay waits for the original source", Originals.Review(hw).Count(x => x.Eligible) == 3);
+            hw.Charger = false;
+            hw.PlanId = Guid.NewGuid();
+            check("do not write to another plan", Originals.Review(hw).Count == 1);
+            hw.PlanId = Guid.Empty;
+            hw.SetRefresh(100);
+            check("external screen edit skipped in preview", Originals.Review(hw).Count(x => x.Eligible) == 3);
+            Originals.Apply(saved);
+            check("stale preview preserves external edit and restores other values", hw.ReadRefresh().Current == 100 &&
+                hw.ReadBoost() == true && hw.ReadPowerMode() == PowerModes.Balanced && hw.ReadPlanSetting(PlanSetting.Cooling, true) == 1);
+            check("restored mode will not reapply at sign-in", hw.GetOption(Profile.Slot(false)) == null);
+            Originals.Rate(hw, 75);
+            Originals.Rate(hw, 120);
+            Originals.Apply(Originals.Review(hw));
+            check("first original after external edit survives repeated writes", hw.ReadRefresh().Current == 100 && Originals.Review(hw).Count == 0);
+            Originals.Rate(hw, 0);
+            Originals.Apply(Originals.Review(hw));
+            check("restoring manual rate clears Auto", !hw.ReadRefresh().Managed && hw.ReadRefresh().Current == 100);
+            Originals.Boost(hw, false);
+            hw.Charger = true;
+            Originals.Boost(hw, false);
+            Originals.Apply(Originals.Review(hw));
+            check("restore boost for both power sources", hw.BoostLevel(true) == 2 && hw.BoostLevel(false) == 2);
+            var value = "a";
+            var setting = new Original(hw, "test", "test", () => value, s => { }, s => s);
+            try { setting.Change(() => { throw new HardwareException("refused"); }); } catch (HardwareException) { }
+            check("refused change leaves no new record", !setting.Inspect());
+            setting.Change(() => value = "b");
+            setting.Inspect();
+            check("failed readback retains recovery data", Originals.Apply(new[] { setting }).Contains("Could not verify") && setting.Inspect());
+
+            Func<int, string, string, int, int, string> interval = (hour, type, ac, duration, drain) =>
+                "<UsageEntry LocalTimestamp='" + new DateTime(2026, 12, 27, 23, 0, 0).AddHours(hour).ToString("s") +
+                "' EntryType='" + type + "' Ac='" + ac + "' Duration='" + duration * TimeSpan.TicksPerHour + "' Discharge='" + drain + "'/>";
+            Func<string, BatteryHistory> read = xml =>
+            {
+                var doc = new System.Xml.XmlDocument();
+                doc.LoadXml("<BatteryReport><Battery><FullChargeCapacity>50000</FullChargeCapacity></Battery>" + xml +
+                    interval(19,"Active","0",1,0) + interval(20,"ReportGenerated","0",0,0) + "</BatteryReport>");
+                return BatteryHistory.Parse(doc, new DateTime(2026,12,28), 7);
+            };
+            var night = read(interval(0,"ConnectedStandby","0",2,800) + interval(2,"Suspend","0",6,1200) + interval(8,"Active","0",1,2));
+            var gap = night.LongGaps.Single();
+            check("contiguous overnight sleep spans midnight", gap.Hours == 8 && gap.End.Hour == 7 && gap.Wh == 2 && night.SleepLoss == 0.5);
+            check("AC and active time separate gaps", read(interval(0,"Suspend","0",2,200) + interval(2,"Suspend","1",1,0) +
+                interval(3,"Suspend","0",2,200) + interval(5,"Active","0",1,1)).LongGaps.Count() == 2);
+            check("unreliable gaps excluded", !read(interval(0,"Suspend","0",5,100) + interval(1,"Suspend","0",3,-20)
+                + interval(4,"Suspend","0",4,80000) + interval(8,"Unknown","0",11,0)).LongGaps.Any());
+            check("missing energy is not zero", !read(interval(0,"Suspend","0",19,0).Replace(" Discharge='0'", "")).LongGaps.Any());
+            check("real zero retained", read(interval(0,"Suspend","0",19,0)).LongGaps.Single().Wh == 0);
         }
     }
 }

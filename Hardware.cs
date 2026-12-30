@@ -7,7 +7,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.Win32;
 
-// This app runs as admin, so no DLL may ever load from the app's own folder, where any program could have put it.
+// Some tools run as admin, so no DLL may ever load from the app's own folder, where any program could have put it.
 [assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
 [assembly: System.Reflection.AssemblyTitle("XPS Control")] // the name Windows shows for the program
 [assembly: System.Reflection.AssemblyProduct("XPS Control")]
@@ -15,7 +15,7 @@ using Microsoft.Win32;
 
 namespace XpsControl
 {
-    static class App { public const string Version = "0.12.1"; }
+    static class App { public const string Version = "0.13.0"; }
 
     /// <summary>A failure whose message is fit to show to the user.</summary>
     class HardwareException : Exception { public HardwareException(string m) : base(m) { } }
@@ -99,6 +99,10 @@ namespace XpsControl
         ChargeState ReadCharge();           // null: the laptop has no such control
         void SetChargeMode(string token);
         void SetChargeLimit(int stop);
+        Guid PlanId { get; }
+        string ScreenId { get; }
+        uint? BoostLevel(bool ac);
+        void SetBoostLevel(bool ac, uint level);
         Guid ReadPowerMode();
         void SetPowerMode(Guid mode);
         bool? ReadBoost();                  // null: Windows does not offer the setting. Like the power mode, for the power source in use
@@ -387,9 +391,9 @@ namespace XpsControl
         {
             var problems = new List<string>();
             Action<Action> Try = step => { try { step(); } catch (Exception e) { problems.Add(e.Message); } };
-            Try(() => hw.SetPowerMode(Power));
-            Try(() => { if (Boost != null && hw.ReadBoost() != null) hw.SetBoost(Boost.Value); });
-            Try(() => { int? hz = RateFor(hw.ReadRefresh()); if (hz != null) hw.SetRefresh(hz.Value); });
+            Try(() => Originals.Power(hw, Power));
+            Try(() => { if (Boost != null && hw.ReadBoost() != null) Originals.Boost(hw, Boost.Value); });
+            Try(() => { int? hz = RateFor(hw.ReadRefresh()); if (hz != null) Originals.Rate(hw, hz.Value); });
             if (problems.Count > 0) throw new HardwareException(Name + " mode is only partly set. " + string.Join(" ", problems));
         }
 
@@ -398,7 +402,7 @@ namespace XpsControl
         {
             new Profile { Name = "The earlier", Power = s.Power, Boost = s.Boost, Screen = ScreenRate.Keep }.Apply(hw);
             var now = hw.ReadRefresh();
-            if (now != null && !now.Managed && s.Screen != null && !s.Screen.Managed && now.Current != s.Screen.Current) hw.SetRefresh(s.Screen.Current);
+            if (now != null && !now.Managed && s.Screen != null && !s.Screen.Managed && now.Current != s.Screen.Current) Originals.Rate(hw, s.Screen.Current);
         }
     }
 
@@ -437,7 +441,7 @@ namespace XpsControl
             Action<Action> Try = step => { try { step(); } catch (Exception e) { problems.Add(e.Message); } };
             Try(() => { var c = hw.ReadColor(); if (c != null && c.Mode != Color) hw.SetColor(Color); });
             Try(() => { var s = hw.ReadScreenSaving(); if (s != null && s.Level != Level(s.Max)) hw.SetScreenSaving(Level(s.Max)); });
-            if (Saver) Try(() => { var r = hw.ReadRefresh(); if (r != null && !r.Managed && r.Current != RefreshRules.Everyday(r.Rates)) hw.SetRefresh(RefreshRules.Everyday(r.Rates)); });
+            if (Saver) Try(() => { var r = hw.ReadRefresh(); if (r != null && !r.Managed && r.Current != RefreshRules.Everyday(r.Rates)) Originals.Rate(hw, RefreshRules.Everyday(r.Rates)); });
             if (problems.Count > 0) throw new HardwareException(Name + " is only partly set. " + string.Join(" ", problems));
         }
     }
@@ -537,7 +541,7 @@ namespace XpsControl
         {
             return "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">" +
                 "<Triggers><LogonTrigger><Enabled>true</Enabled><UserId>" + user + "</UserId></LogonTrigger></Triggers>" +
-                "<Principals><Principal id=\"Owner\"><UserId>" + user + "</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>" +
+                "<Principals><Principal id=\"Owner\"><UserId>" + user + "</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>" +
                 "<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>" +
                 "<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Enabled>true</Enabled></Settings>" +
                 "<Actions Context=\"Owner\"><Exec><Command>" + System.Security.SecurityElement.Escape(exe) + "</Command><Arguments>--tray</Arguments></Exec></Actions></Task>";
@@ -659,7 +663,7 @@ namespace XpsControl
     {
         const string Dll = "ControlLib.dll";
         const CallingConvention C = CallingConvention.Cdecl;
-        const DllImportSearchPath System32 = DllImportSearchPath.System32; // this app runs as admin: never load it from the app's folder
+        const DllImportSearchPath System32 = DllImportSearchPath.System32; // never load a DLL from the app folder
         [DefaultDllImportSearchPaths(System32)] [DllImport(Dll, CallingConvention = C)] static extern int ctlInit(byte[] args, out IntPtr api);
         [DefaultDllImportSearchPaths(System32)] [DllImport(Dll, CallingConvention = C)] static extern int ctlClose(IntPtr api);
         [DefaultDllImportSearchPaths(System32)] [DllImport(Dll, CallingConvention = C)] static extern int ctlEnumerateDevices(IntPtr api, ref uint count, IntPtr[] devices);
@@ -1313,12 +1317,30 @@ namespace XpsControl
 
         // ---- This app's own choices, and starting with Windows ----
 
-        public string GetOption(string name) { using (var k = Registry.LocalMachine.OpenSubKey(Saved)) return k == null ? null : k.GetValue(name) as string; }
+        // An empty per-user value clears a preference inherited from pre-0.13 installs.
+        public string GetOption(string name)
+        {
+            using (var k = Registry.CurrentUser.OpenSubKey(Saved))
+            {
+                var own = k == null ? null : k.GetValue(name) as string;
+                if (own != null) return own == "" ? null : own;
+            }
+            if (name.StartsWith("Undo ", StringComparison.Ordinal)) return null;
+            using (var k = Registry.LocalMachine.OpenSubKey(Saved))
+            {
+                if (k == null) return null;
+                if (name == "AutoRefresh") return k.GetValue(name) as int? == 1 ? "1" : null;
+                return k.GetValue(name) as string;
+            }
+        }
 
         public void SetOption(string name, string value)
         {
-            using (var k = Registry.LocalMachine.CreateSubKey(Saved))
-                if (value == null) k.DeleteValue(name, false); else k.SetValue(name, value);
+            using (var k = Registry.CurrentUser.CreateSubKey(Saved))
+            {
+                if (value == null && name.StartsWith("Undo ", StringComparison.Ordinal)) k.DeleteValue(name, false);
+                else k.SetValue(name, value ?? "");
+            }
         }
 
         public bool ReadAutostart() { string said; return Tool("schtasks.exe", "/query /tn \"" + Autostart.Task + "\"", out said) == 0; }
@@ -1357,6 +1379,14 @@ namespace XpsControl
             }
         }
 
+        public Guid PlanId { get { return ActiveScheme(); } }
+
+        public uint? BoostLevel(bool ac)
+        {
+            var pair = BoostModes(ActiveScheme());
+            return pair == null ? (uint?)null : ac ? pair.Item1 : pair.Item2;
+        }
+
         public bool? ReadBoost()
         {
             var m = BoostModes(ActiveScheme());
@@ -1366,22 +1396,25 @@ namespace XpsControl
         /// <summary>Only for the power source in use, as Windows does with the power mode. Otherwise Quiet on battery would slow the laptop when plugged in.</summary>
         public void SetBoost(bool on)
         {
-            Guid scheme = ActiveScheme(), g = Processor, b = BoostMode;
-            bool pluggedIn = PluggedIn;
-            var now = BoostModes(scheme);
-            if (now == null) throw new HardwareException("Windows does not offer the CPU boost setting.");
-            uint value = 0, was = pluggedIn ? now.Item1 : now.Item2;
+            Guid scheme = ActiveScheme();
+            bool ac = PluggedIn;
+            uint? current = BoostLevel(ac);
+            if (!current.HasValue) throw new HardwareException("Windows does not offer the CPU boost setting.");
             string name = "Boost " + scheme;
-            using (var k = Registry.LocalMachine.CreateSubKey(Saved))
-            {
-                string saved = k.GetValue(name) as string;
-                if (on) { var old = SavedBoost.Read(saved); value = was != 0 ? was : pluggedIn ? old.Item1 : old.Item2; }
-                else if (was != 0) k.SetValue(name, SavedBoost.With(saved, pluggedIn, was));
-            }
+            string saved = GetOption(name);
+            if (!on && current.Value != 0) SetOption(name, SavedBoost.With(saved, ac, current.Value));
+            var old = SavedBoost.Read(saved);
+            if (scheme != ActiveScheme() || ac != PluggedIn) throw new HardwareException("Power source or plan changed. Try again.");
+            SetBoostLevel(ac, !on ? 0 : current.Value != 0 ? current.Value : ac ? old.Item1 : old.Item2);
+        }
+
+        public void SetBoostLevel(bool pluggedIn, uint value)
+        {
+            Guid scheme = ActiveScheme(), g = Processor, b = BoostMode;
             uint e = pluggedIn ? PowerWriteACValueIndex(IntPtr.Zero, ref scheme, ref g, ref b, value) : PowerWriteDCValueIndex(IntPtr.Zero, ref scheme, ref g, ref b, value);
             if (e == 0) e = PowerSetActiveScheme(IntPtr.Zero, ref scheme); // makes Windows use the new values now
             if (e != 0) throw new HardwareException("Windows refused the CPU boost setting (code " + e + ").");
-            now = BoostModes(scheme);
+            var now = BoostModes(scheme);
             if (now == null || (pluggedIn ? now.Item1 : now.Item2) != value) throw new HardwareException("Windows kept its old CPU boost setting.");
         }
 
@@ -1409,6 +1442,29 @@ namespace XpsControl
             return m;
         }
 
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct MonitorInfo
+        {
+            public int Size;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string Name;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string Description;
+            public int Flags;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string Id;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string Key;
+        }
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        static extern bool EnumDisplayDevices(string device, uint index, ref MonitorInfo info, uint flags);
+
+        public string ScreenId
+        {
+            get
+            {
+                var info = new MonitorInfo { Size = Marshal.SizeOf(typeof(MonitorInfo)) };
+                string device = System.Windows.Forms.Screen.PrimaryScreen.DeviceName;
+                return EnumDisplayDevices(device, 0, ref info, 1) && !string.IsNullOrEmpty(info.Id) ? info.Id : null;
+            }
+        }
+
         public RefreshState ReadRefresh()
         {
             var now = CurrentMode();
@@ -1416,7 +1472,7 @@ namespace XpsControl
             var m = EmptyMode();
             for (int i = 0; EnumDisplaySettingsW(null, i, ref m); i++) // bit 2 of Flags is interlaced; 0 and 1 Hz mean "default"
                 if (m.Width == now.Width && m.Height == now.Height && m.Bits == now.Bits && (m.Flags & 2) == 0 && m.Hz > 1 && !s.Rates.Contains((int)m.Hz)) s.Rates.Add((int)m.Hz);
-            using (var k = Registry.LocalMachine.OpenSubKey(Saved)) s.Auto = k != null && (k.GetValue("AutoRefresh") as int? ?? 0) == 1;
+            s.Auto = GetOption("AutoRefresh") == "1";
             if (s.Rates.Count < 2) return null;
             bool? dynamic = DynamicRefresh.Read();
             s.CanBeDynamic = dynamic != null && s.Rates.Max() >= 120 && RefreshRules.Everyday(s.Rates) < s.Rates.Max();
@@ -1426,8 +1482,12 @@ namespace XpsControl
 
         public void SetRefresh(int hz)
         {
-            using (var k = Registry.LocalMachine.CreateSubKey(Saved)) k.SetValue("AutoRefresh", hz == 0 ? 1 : 0);
-            if (hz == 0) ApplyAutoRefresh();
+            if (hz == 0)
+            {
+                var rates = ReadRefresh();
+                if (rates == null) throw new HardwareException("No refresh rate choices on this screen.");
+                SetRate(RefreshRules.AutoRate(rates.Rates, PluggedIn));
+            }
             else if (hz != RefreshState.Dynamically) SetRate(hz);
             else
             {
@@ -1437,6 +1497,7 @@ namespace XpsControl
                 DynamicRefresh.TurnOn();
                 if (DynamicRefresh.Read() != true) throw new HardwareException("Windows left the dynamic refresh rate off.");
             }
+            SetOption("AutoRefresh", hz == 0 ? "1" : "0");
         }
 
         public void ApplyAutoRefresh()
@@ -1582,6 +1643,7 @@ namespace XpsControl
                 uint r = Diag(diagnostics, DiagRead.FanSpeed, 0).Item1;
                 return DiagRead.Failed(r, DiagRead.FanSpeed) ? (double?)null : r & 0xFFFF;
             }
+            catch (UnauthorizedAccessException) { noDiagnostics = true; return null; }
             catch (ManagementException) { noDiagnostics = true; return null; } // the other figures still count
         }
 
@@ -1607,6 +1669,7 @@ namespace XpsControl
             s.Mbps = highest(Network) * 8 / 1000000;
             try { s.Temperature = Readings.Warmest(QueryIfPresent(Wmi, "SELECT Temperature FROM EsifDeviceInformation").Select(z => { using (z) return Convert.ToInt32(z["Temperature"]); }).ToList()); }
             catch (ManagementException) { } // the other figures still count
+            catch (UnauthorizedAccessException) { }
             s.Fan = FanSpeed();
             var battery = new byte[32];
             if (CallNtPowerInformation(5, IntPtr.Zero, 0, battery, 32) == 0) s.Watts = Readings.BatteryWatts(battery);
@@ -2005,6 +2068,10 @@ namespace XpsControl
         public ChargeState ReadCharge() { return locked ? null : new ChargeState { Mode = charge.Mode, Start = charge.Start, Stop = charge.Stop, Supported = charge.Supported }; }
         public void SetChargeMode(string t) { Wait(); charge.Mode = t; }
         public void SetChargeLimit(int stop) { Wait(); charge.Mode = "Custom"; charge.Stop = stop; charge.Start = ChargeRules.StartFor(stop); }
+        public Guid PlanId { get; set; }
+        public string ScreenId { get { return "Demo screen"; } }
+        public uint? BoostLevel(bool ac) { return boost[ac ? 1 : 0] ? 2u : 0u; }
+        public void SetBoostLevel(bool ac, uint value) { boost[ac ? 1 : 0] = value != 0; }
         public Guid ReadPowerMode() { return power[Source]; }
         public void SetPowerMode(Guid m) { Wait(); power[Source] = m; }
         public bool? ReadBoost() { return boost[Source]; }
@@ -2037,6 +2104,8 @@ namespace XpsControl
             Wait();
             var h = new BatteryHistory { Design = 52, Full = 50.4, Cycles = 31, Used = 71.5, UsedHours = 10.4, Asleep = 9.8, AsleepHours = 61 };
             double[] used = { 11.2, 6.1, 0, 14.8, 9.3, 18.6, 11.5 }, asleep = { 1.9, 1.2, 0, 1.6, 0.9, 2.4, 1.8 };
+            for (int i = 0; i < 3; i++)
+                h.Gaps.Add(new SleepGap { Start = DateTime.Today.AddDays(-1 - i).AddHours(23), Hours = 8 - 0.5 * i, Wh = asleep[6 - i] });
             for (int i = 0; i < 7; i++) h.Days.Add(new BatteryDay { Day = DateTime.Today.AddDays(i - 6), Used = used[i], Asleep = asleep[i] });
             return h;
         }

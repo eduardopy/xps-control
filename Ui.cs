@@ -36,7 +36,7 @@ namespace XpsControl
         }
     }
 
-    class MainForm : Form
+    partial class MainForm : Form
     {
         readonly IHardware hw;
         readonly Kit kit;
@@ -62,8 +62,11 @@ namespace XpsControl
 
         int S(int px) { return kit.S(px); }
 
-        public MainForm(IHardware hw, float? forcedScale, bool startHidden)
+        public MainForm(IHardware hw, float? forcedScale, bool startHidden) : this(hw, forcedScale, startHidden, null) { }
+
+        public MainForm(IHardware hw, float? forcedScale, bool startHidden, string tool)
         {
+            this.tool = tool;
             this.hw = hw; this.startHidden = startHidden;
             float scale;
             using (var g = Graphics.FromHwnd(IntPtr.Zero)) scale = forcedScale ?? g.DpiX / 96f;
@@ -95,7 +98,14 @@ namespace XpsControl
             kit.Changed = Fit;
             toast.Busy("Reading the laptop\u2026");
 
-            tray = new NotifyIcon { Icon = Icon, Text = "XPS Control", Visible = true, ContextMenuStrip = kit.Menu() };
+            if (tool != null)
+            {
+                ShowInTaskbar = true;
+                rail.Visible = false;
+                Text = "XPS Control — Administrator";
+                exiting = true;
+            }
+            tray = new NotifyIcon { Icon = Icon, Text = "XPS Control", Visible = tool == null, ContextMenuStrip = kit.Menu() };
             tray.ContextMenuStrip.Items.Add("Open", null, (s, e) => Open());
             tray.ContextMenuStrip.Items.Add("Exit", null, (s, e) => { exiting = true; Close(); });
             tray.ContextMenuStrip.Opening += (s, e) => { menuTimer.Start(); RefreshMenu(); };
@@ -106,7 +116,7 @@ namespace XpsControl
             Deactivate += (s, e) => leaving.Start();
             Activated += (s, e) => leaving.Stop();
             timer.Tick += async (s, e) => await Poll();
-            VisibleChanged += (s, e) => { timer.Enabled = Visible; foreach (var t in tiles) t.Restart(); if (!Visible && ready) Tidy(); }; // nothing is read while the window is hidden
+            VisibleChanged += (s, e) => { timer.Enabled = Visible && tool == null; foreach (var t in tiles) t.Restart(); if (!Visible && ready) Tidy(); }; // nothing is read while the window is hidden
             alertTimer.Tick += (s, e) => { CheckBattery(); Measure(); };
             Load += (s, e) => Start();
             Place();
@@ -132,7 +142,7 @@ namespace XpsControl
         {
             if (started) return;
             started = true;
-            await Build();
+            if (tool == null) await Build(); else await BuildTool();
         }
 
         /// <summary>Started by Windows at sign-in, the app begins in the tray: same work, no window.</summary>
@@ -161,7 +171,7 @@ namespace XpsControl
 
         protected override bool ProcessCmdKey(ref Message msg, Keys key)
         {
-            if (key == Keys.Escape) { Hide(); return true; }
+            if (key == Keys.Escape) { if (tool == null) Hide(); else Close(); return true; }
             return base.ProcessCmdKey(ref msg, key);
         }
 
@@ -171,7 +181,7 @@ namespace XpsControl
 
         void Place()
         {
-            int side = S(16), edge = Math.Max(S(18), SystemInformation.VerticalScrollBarWidth + 2), left = S(68); // the scroll bar fits beside the page, so nothing moves when it appears
+            int side = S(16), edge = Math.Max(S(18), SystemInformation.VerticalScrollBarWidth + 2), left = tool == null ? S(68) : 0; // the scroll bar fits beside the page, so nothing moves when it appears
             var a = Screen.PrimaryScreen.WorkingArea;
             ClientSize = new Size(left + side + Wide + edge, Math.Min(S(620), a.Height - S(60)));
             Location = new Point(a.Right - Width - S(10), a.Bottom - Height - S(10));
@@ -362,6 +372,9 @@ namespace XpsControl
             await Section("Updates", Page.Apps, BuildUpdates);
             await Section("Startup apps", Page.Apps, BuildStartup);
             await Section("Windows suggestions", Page.Apps, BuildSuggestions);
+            on = pages[Page.Settings];
+            Group("Restore settings");
+            AddButton("Original power settings", "Review", ReviewOriginals, "Check changes before restoring. Later edits outside this app are skipped.");
             await Section("Mode editor", Page.Settings, BuildEditor);
             await Section("Automatic modes", Page.Settings, BuildAutomatic);
             await Section("This app", Page.Settings, BuildApp);
@@ -478,7 +491,7 @@ namespace XpsControl
                 foreach (int each in rates.Concat(RefreshRules.Choices(now.Screen)))
                 {
                     int hz = each; string name = RateName(hz);
-                    rateItem.DropDownItems.Add(new ToolStripMenuItem(name, null, (s, e) => FromKeyboard(() => { hw.SetRefresh(hz); return Choice(name, "Screen refresh rate"); }, RefreshModes)) { Tag = hz });
+                    rateItem.DropDownItems.Add(new ToolStripMenuItem(name, null, (s, e) => FromKeyboard(() => { Originals.Rate(hw, hz); return Choice(name, "Screen refresh rate"); }, RefreshModes)) { Tag = hz });
                 }
             }
             items.Add(microphoneItem = new ToolStripMenuItem("Mute microphone", null, (s, e) => SwitchMicrophone()));
@@ -493,7 +506,7 @@ namespace XpsControl
             FromKeyboard(() =>
             {
                 bool on = hw.ReadBoost() != true;
-                hw.SetBoost(on);
+                Originals.Boost(hw, on);
                 return Choice(on ? "CPU boost on" : "CPU boost off", on ? "Full speed when needed" : "Cooler and quieter, but much slower");
             }, RefreshModes);
         }
@@ -537,7 +550,7 @@ namespace XpsControl
             modeNote = AddNote("");
             modeCard = into;
             Group(); quickCard = into;
-            if (now.Boost != null) homeBoost = AddSwitch("CPU boost", on => hw.SetBoost(on), RefreshModes, " ");
+            if (now.Boost != null) homeBoost = AddSwitch("CPU boost", on => Originals.Boost(hw, on), RefreshModes, " ");
             AddRates(now.Screen, RefreshModes);
             BuildMenu(now);
             modeRow = row;
@@ -551,12 +564,13 @@ namespace XpsControl
             var first = new List<KeyValuePair<int, string>> { Choice(0, "Auto") };
             if (screen.CanBeDynamic) first.Add(Choice(RefreshState.Dynamically, "Dynamic"));
             rateRows.Add(AddChoice("Refresh rate", first.Concat(RefreshRules.Choices(screen).Select(r => Choice(r, r + " Hz"))),
-                hz => Apply(hz == 0 ? "Auto refresh rate" : hz < 0 ? "Dynamic refresh rate" : hz + " Hz", () => hw.SetRefresh(hz), refresh),
+                hz => Apply(hz == 0 ? "Auto refresh rate" : hz < 0 ? "Dynamic refresh rate" : hz + " Hz", () => Originals.Rate(hw, hz), refresh),
                 "Auto: " + screen.Rates.Max() + " Hz plugged in, " + everyday + " Hz on battery." + (screen.CanBeDynamic ? "\nDynamic: " + everyday + " Hz, faster while you scroll or draw." : "")));
         }
 
         async Task BuildThermal()
         {
+            if (Standard) return;
             var now = await Run(hw.ReadThermal);
             if (now == null || modeCard == null) return;
             into = modeCard;
@@ -683,7 +697,12 @@ namespace XpsControl
 
         void PowerChanged(object sender, PowerModeChangedEventArgs e)
         {
-            if (e.Mode != Microsoft.Win32.PowerModes.Suspend && IsHandleCreated) BeginInvoke((Action)FollowCharger);
+            if (e.Mode == Microsoft.Win32.PowerModes.Suspend || !IsHandleCreated) return;
+            BeginInvoke((Action)(() =>
+            {
+                FollowCharger();
+                if (e.Mode == Microsoft.Win32.PowerModes.Resume && Visible && page == Page.Battery) ReadPage();
+            }));
         }
 
         // ---- Battery page: how long it lasts ----
@@ -693,7 +712,8 @@ namespace XpsControl
 
         const string BoostOn = ", boost on", BoostOff = ", boost off", Drain = "Drain ", Measuring = "Compare modes", AppHours = "App list hours";
         Stat lastsStat, healthStat, asleepStat;
-        Words lifeNote, appNote;
+        Words lifeNote, appNote, sleepNote;
+        Bars sleepBars;
         Bars dayBars, appBars, modeBars;
         IPick<int> periodRow;
         Row readRow;
@@ -723,26 +743,56 @@ namespace XpsControl
             on.Controls.Add(grid);
             lifeNote = new Words(kit, "", kit.Small, theme.Muted) { Margin = new Padding(S(2), S(8), 0, 0) };
             on.Controls.Add(lifeNote);
+            Group("Sleep and overnight drain");
+            sleepNote = AddNote("");
+            sleepBars = AddBars(0.36f, 0.34f);
             return Task.FromResult(0);
         }
 
-        async Task BuildUse()
+        void BuildEnergy()
         {
             Group("What used the battery");
             periodRow = AddBig("Show", new[] { Choice(0, "Last 24 hours"), Choice(1, "Last 7 days") }, v => { period = v; ShowApps(); });
             appBars = AddBars(0.4f, 0.3f);
             appNote = AddNote("");
+            if (tool != null) { readRow = AddRow("App list", new Label { Text = "", Width = 1 }); readRow.Sub = "Reading…"; return; }
             readRow = AddButton("App list", "Read now", async () => { try { await RefreshBattery(true); } catch (Exception e) { Say(e.Message, true); } }, "Reading it is the slowest thing the app does, a few seconds. An app in front also counts the screen.");
+        }
+
+        async Task BuildUse()
+        {
+            if (Standard)
+            {
+                Group("What used the battery");
+                AdminLink("Energy use by app", "energy");
+            }
+            else
+            {
+                BuildEnergy();
+                await BuildSchedule();
+            }
+            BuildDays();
+            await BuildComparison();
+        }
+
+        async Task BuildSchedule()
+        {
             int.TryParse(await Run(() => hw.GetOption(AppHours)), out appHours);
             if (appHours != 1 && appHours != 12) appHours = 24;
             IPick<int> often = null;
             often = AddChoice("Read the list", new[] { Choice(24, "Once a day"), Choice(12, "Twice a day"), Choice(1, "Every hour") }, v => Apply("Saving", () => hw.SetOption(AppHours, v == 24 ? null : v.ToString(CultureInfo.InvariantCulture)), () => { appHours = v; often.Put(v); return Task.FromResult(0); }, "Saved."), "At most this often, and only when you open this page.", true);
             often.Put(appHours);
+        }
 
+        void BuildDays()
+        {
             Group("Last 7 days on battery");
             AddNote("In use, then asleep or off in gray.", 2);
             dayBars = AddBars(0.25f, 0.3f);
+        }
 
+        async Task BuildComparison()
+        {
             Group("Which mode lasts longest");
             measuring = await Run(() => hw.GetOption(Measuring)) != null;
             await AddOption("Compare the modes", () => hw.GetOption(Measuring) != null, on =>
@@ -767,7 +817,7 @@ namespace XpsControl
             // Not through the gate: it takes a few seconds, and the other controls should keep working.
             try { ShowHistory(await Task.Run((Func<BatteryHistory>)hw.ReadBatteryHistory)); } catch (Exception e) { problem = e.Message; }
             bool apps = appsToo || appPower == null || BatteryRecords.Due(appsRead, appHours, DateTime.Now);
-            if (apps)
+            if (apps && !Standard)
             {
                 readRow.Sub = "Reading\u2026";
                 try { appPower = await Task.Run((Func<AppPowerList[]>)hw.ReadAppPower); appsRead = DateTime.Now; } catch (Exception e) { problem = problem ?? e.Message; }
@@ -781,7 +831,15 @@ namespace XpsControl
 
         void ShowHistory(BatteryHistory h)
         {
-            if (h == null) { lifeNote.Text = "Windows found no battery."; return; }
+            ShowSleep(h);
+            if (h == null)
+            {
+                fullWh = 0;
+                lifeNote.Text = "Windows found no battery.";
+                lastsStat.Show(null, ""); asleepStat.Show(null, ""); healthStat.Show(null, "");
+                dayBars.Show(new BarLine[0]);
+                return;
+            }
             fullWh = h.Full;
             if (h.Watts == null) lastsStat.Show(null, "not enough use yet"); else lastsStat.Show(Time(h.Full / h.Watts.Value), "at " + Number(h.Watts, "0.0") + " W on average");
             if (h.Design > 0 && h.Full > 0) healthStat.Show(Math.Min(100, Math.Round(100 * h.Full / h.Design)) + "%", h.Cycles > 0 ? h.Cycles + (h.Cycles == 1 ? " cycle" : " cycles") : ""); else healthStat.Show(null, "");
@@ -791,10 +849,30 @@ namespace XpsControl
             dayBars.Show(h.Days.Select(d => new BarLine { Label = d.Day.ToString("ddd d MMM", CultureInfo.CurrentCulture), First = d.Used, Second = d.Asleep, Text = d.Used + d.Asleep < 0.05 ? "none" : Number(d.Used, "0.0") + " + " + Wh(d.Asleep) }));
         }
 
+        void ShowSleep(BatteryHistory h)
+        {
+            var gaps = h == null ? new List<SleepGap>() : h.LongGaps.Take(3).ToList();
+            if (gaps.Count == 0)
+            {
+                sleepNote.Text = "No completed sleep or off periods of at least an hour on battery in the last seven days.";
+                sleepBars.Show(new BarLine[0]);
+                return;
+            }
+
+            var last = gaps[0];
+            Func<double, string> loss = wh => h.Full > 0 ? Number(100 * wh / h.Full, "0.0") + "%" : Wh(wh);
+            sleepNote.Text = "Last break, " + last.Start.ToString("ddd HH:mm") + " to " + last.End.ToString("ddd HH:mm") +
+                ". Lost " + loss(last.Wh) + " over " + Time(last.Hours) + " (" + loss(last.Wh / last.Hours) +
+                " per hour). Windows can include time powered off.";
+            sleepBars.Show(gaps.Select(g => new BarLine { Label = g.Start.ToString("ddd d MMM"), First = g.Wh,
+                Text = Number(g.Hours, "0.0") + " h" + Dot + loss(g.Wh) }));
+        }
+
         string ReadAt() { return "Read " + (appsRead.Date == DateTime.Today ? "today" : appsRead.ToString("ddd d MMM", CultureInfo.CurrentCulture)) + " at " + appsRead.ToString("t", CultureInfo.CurrentCulture) + "."; }
 
         void ShowApps()
         {
+            if (periodRow == null) return;
             const int Shown = 7;
             periodRow.Put(period);
             var now = appPower == null ? null : appPower[period];
@@ -846,9 +924,16 @@ namespace XpsControl
 
         async Task BuildCharge()
         {
+            if (Standard)
+            {
+                Group("Charging");
+                await BuildAlert();
+                AdminLink("Dell charging and thermals", "firmware");
+                return;
+            }
             var now = await Run(hw.ReadCharge);
             Group("Charging");
-            if (now == null) { await BuildAlert(); return; }
+            if (now == null) { if (tool == null) await BuildAlert(); else AddNote("No charging controls were reported."); return; }
             var all = new[] { Choice("Adaptive", "Adaptive"), Choice("Standard", "Standard"), Choice("Express", "Fast"), Choice("PrimAcUse", "Plugged in"), Choice("Custom", "Limit") };
             bool limit = now.Stop != null && (now.Supported.Count == 0 || now.Supported.Contains("Custom"));
             var names = all.Where(c => c.Key == "Custom" ? limit : now.Supported.Count == 0 || now.Supported.Contains(c.Key)).ToList();
@@ -922,7 +1007,7 @@ namespace XpsControl
                 var pick = AddChoice(s.Title, s.BatteryOnly ? s.Choices(now[0]) : s.Choices(now), v =>
                 {
                     bool plugged = showPlugged;
-                    Apply("Changing it", () => hw.SetPlanSetting(s, plugged, v), RefreshPower, s.Title + ": " + s.Name(v) + (plugged ? ", plugged in." : ", on battery."));
+                    Apply("Changing it", () => Originals.SetPlan(hw, s, plugged, v), RefreshPower, s.Title + ": " + s.Name(v) + (plugged ? ", plugged in." : ", on battery."));
                 }, s.Note, true);
                 planRows.Add(new PlanRow { Setting = s, Pick = pick, Line = (Row)((Control)pick).Parent });
             }
@@ -1117,10 +1202,19 @@ namespace XpsControl
 
         async Task BuildWifi()
         {
-            var now = await Run(hw.ReadWifi);
+            WifiState now;
+            try { now = await Run(hw.ReadWifi); }
+            catch (Exception)
+            {
+                if (!Standard) throw;
+                Group("Wi-Fi");
+                AdminLink("Preferred band", "wifi");
+                return;
+            }
             if (now == null) return;
             Group("Wi-Fi");
-            if (now.Bands.Count < 2) { var says = AddNote(""); showWifi = w => { if (w != null) says.Text = WifiBands.Describe(w); }; }
+            if (Standard && now.Bands.Count >= 2) AdminLink("Preferred band", "wifi");
+            if (Standard || now.Bands.Count < 2) { var says = AddNote(""); showWifi = w => { if (w != null) says.Text = WifiBands.Describe(w); }; }
             else
             {
                 var row = AddChoice("Band", now.Bands, v => Apply("Changing the band, Wi-Fi drops for a few seconds", () => hw.SetWifiBand(v), RefreshWifi, "Wi-Fi now prefers: " + now.Bands.First(b => b.Key == v).Value + "."),
@@ -1140,6 +1234,12 @@ namespace XpsControl
         async Task BuildSoftware()
         {
             Group();
+            if (Standard)
+            {
+                AdminLink("Services and startup apps", "services");
+                AddWindows("Uninstall apps", "ms-settings:appsfeatures");
+                return;
+            }
             foreach (var each in SoftwareGroup.All)
             {
                 var g = each;
@@ -1161,7 +1261,7 @@ namespace XpsControl
                 };
                 softwareRows[g](now);
             }
-            AddWindows("Uninstall apps", "ms-settings:appsfeatures");
+            if (tool == null) AddWindows("Uninstall apps", "ms-settings:appsfeatures");
         }
 
         async Task RefreshSoftware() { foreach (var row in softwareRows) { var g = row.Key; row.Value(await Run(() => hw.ReadSoftware(g))); } }
@@ -1216,6 +1316,8 @@ namespace XpsControl
         {
             if (startupList == null) return;
             var now = await Run(hw.ReadStartupApps);
+            if (Standard || tool == "services")
+                now = now.Where(a => (a.Place == StartupPlace.Machine || a.Place == StartupPlace.Machine32 || a.Place == StartupPlace.MachineFolder) == (tool == "services")).ToList();
             Fill(startupList, () =>
             {
                 if (now.Count == 0) AddNote("None besides parts of Windows and drivers.");
@@ -1251,6 +1353,29 @@ namespace XpsControl
         IPick<Guid> powerRow;
         IPick<int> boostRow; // -1: leave it alone
         IPick<ScreenRate> screenRow;
+
+        bool reviewing;
+        async void ReviewOriginals()
+        {
+            if (reviewing) return;
+            reviewing = true;
+            try
+            {
+                var items = await Run(() => Originals.Review(hw));
+                string message = "Power mode, CPU boost, display rate and power plan changes since 0.13. Other controls stay as they are.\n\n";
+                message += items.Count == 0 ? "No changes saved for this plan and screen." : string.Join("\n", items.Select(i => i.Preview));
+                message += "\n\nRestoring mode controls clears their remembered charger choice. Switch power sources for the other Windows mode. App and low battery rules still apply.";
+                if (!items.Any(i => i.Eligible)) { MessageBox.Show(this, message, "Original settings"); return; }
+                if (MessageBox.Show(this, message + "\n\nRestore the listed changes now?", "Original settings",
+                    MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+                string result = await Run(() => Originals.Apply(items));
+                MessageBox.Show(this, result, "Restore settings");
+                await RefreshModes();
+                await RefreshPower();
+            }
+            catch (Exception e) { Say(e.Message, true); }
+            finally { reviewing = false; }
+        }
 
         async Task BuildEditor()
         {
@@ -1449,10 +1574,15 @@ namespace XpsControl
 
         Row versionRow;
 
+        async Task BuildSignIn()
+        {
+            await AddOption("Start with Windows", hw.ReadAutostart, hw.SetAutostart, "Installs this version in Program Files and starts it in the tray. After an update, turn this off and on again.");
+        }
+
         async Task BuildApp()
         {
             Group("This app");
-            await AddOption("Start with Windows", hw.ReadAutostart, hw.SetAutostart, "Installs this version in Program Files and starts it in the tray. After an update, turn this off and on again.");
+            if (Standard) AdminLink("Start with Windows", "startup"); else await BuildSignIn();
             stayOpen = KeepOpen || await Run(() => hw.GetOption("Stay open")) != null;
             await AddOption("Stay open when I click elsewhere", () => hw.GetOption("Stay open") != null, on =>
             {
@@ -1479,7 +1609,7 @@ namespace XpsControl
             }
 
             Group("This laptop");
-            AddLink("Restart into the BIOS menu\u2026", AskForBios, Glyph.Next);
+            if (Standard) AdminLink("Restart into BIOS", "bios"); else AddLink("Restart into the BIOS menu\u2026", AskForBios, Glyph.Next);
             AddLink("Copy a report of what it supports", CopyReport, Glyph.Copy);
             if (problems.Count > 0) throw new HardwareException(string.Join(" ", problems));
         }
@@ -1533,7 +1663,7 @@ namespace XpsControl
                 var s = hw.ReadRefresh();
                 if (s == null) throw new HardwareException("The screen has only one refresh rate.");
                 int everyday = RefreshRules.Everyday(s.Rates), hz = s.Current == s.Rates.Max() ? everyday : s.Rates.Max();
-                hw.SetRefresh(hz);
+                Originals.Rate(hw, hz);
                 return Choice(hz + " Hz", "Screen refresh rate");
             }, RefreshModes);
         }
@@ -1611,17 +1741,27 @@ namespace XpsControl
         {
             if (args.Contains("--self-test")) return SelfTest.Run();
             if (args.Contains(UpdateHelper.Switch)) return UpdateHelper.Run();
+            string tool = null;
+            if (args.Contains(Admin.Switch))
+            {
+                if (!Admin.Allowed(args, Admin.User, Admin.Elevated))
+                {
+                    MessageBox.Show("Approve the request using the same Windows account.", "XPS Control");
+                    return 2;
+                }
+                tool = args[1];
+            }
             bool demo = args.Contains("--demo");
             bool first;
             using (new System.IO.FileStream(typeof(Program).Assembly.Location, System.IO.FileMode.Open, System.IO.FileAccess.Read, System.IO.FileShare.Read)) // nobody can swap this file while the app, which runs as admin, may start it again
-            using (var one = new Mutex(true, demo ? "XpsControl.Demo" : "XpsControl.SingleInstance", out first))
+            using (var one = new Mutex(true, tool != null ? "XpsControl.Tools" : demo ? "XpsControl.Demo" : "XpsControl.SingleInstance", out first))
             {
-                if (!first) { MessageBox.Show("XPS Control is already running. Look for it in the tray.", "XPS Control"); return 1; }
+                if (!first) { MessageBox.Show(tool == null ? "XPS Control is already running. Look for it in the tray." : "Close the other administrator window first.", "XPS Control"); return 1; }
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
                 string s = args.FirstOrDefault(a => a.StartsWith("--scale="));
                 float? scale = s == null ? (float?)null : float.Parse(s.Substring(8), CultureInfo.InvariantCulture);
-                Application.Run(new MainForm(demo ? new DemoHardware(args.Contains("--locked")) : (IHardware)new DellHardware(), scale, args.Contains("--tray")) { KeepOpen = args.Contains("--stay") });
+                Application.Run(new MainForm(demo ? new DemoHardware(args.Contains("--locked")) : (IHardware)new DellHardware(), scale, args.Contains("--tray"), tool) { KeepOpen = args.Contains("--stay") });
                 return 0;
             }
         }

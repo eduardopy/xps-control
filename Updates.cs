@@ -150,7 +150,7 @@ namespace XpsControl
             var rights = new DirectorySecurity();
             rights.SetAccessRuleProtection(true, false);
             var who = new List<IdentityReference> { new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null), new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null) };
-            using (var me = WindowsIdentity.GetCurrent()) if (!new WindowsPrincipal(me).IsInRole(WindowsBuiltInRole.Administrator)) who.Add(me.User); // only a test copy runs without admin rights
+            using (var me = WindowsIdentity.GetCurrent()) if (!new WindowsPrincipal(me).IsInRole(WindowsBuiltInRole.Administrator)) who.Add(me.User);
             foreach (var w in who) rights.AddAccessRule(new FileSystemAccessRule(w, FileSystemRights.FullControl, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
             string folder = Path.Combine(Path.GetTempPath(), "XpsControl-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(folder, rights);

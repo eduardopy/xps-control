@@ -41,15 +41,15 @@
   <div class="hero">
     <div class="wrap split">
       <div class="intro">
-        <a class="version" href="https://github.com/eduardopy/xps-control/releases/tag/v0.12.1"><b>v0.12.1 · Experimental</b> Release notes <svg><use href="#out"/></svg></a>
+        <a class="version" href="https://github.com/eduardopy/xps-control/releases/tag/v0.13.0"><b>v0.13.0 · Experimental</b> Release notes <svg><use href="#out"/></svg></a>
         <h1>Your XPS,<br><span>under control.</span></h1>
         <p class="lede">Switch power modes, tune your display and see what drains your battery. One portable tray app, no installer or extra service.</p>
         <div class="actions">
-          <a class="button" href="https://github.com/eduardopy/xps-control/releases/download/v0.12.1/XpsControl.exe"><svg class="windows"><use href="#win"/></svg>Download for Windows</a>
+          <a class="button" href="https://github.com/eduardopy/xps-control/releases/download/v0.13.0/XpsControl.exe"><svg class="windows"><use href="#win"/></svg>Download for Windows</a>
           <a class="text-link" href="#compatibility">Check compatibility <svg><use href="#arrow"/></svg></a>
         </div>
-        <p class="spec">Windows 11 x64 <i></i> 339 KiB <i></i> Free &amp; open source</p>
-        <a class="warning" href="#verify"><svg><use href="#shield"/></svg>Unsigned · Requires administrator access</a>
+        <p class="spec">Windows 11 x64 <i></i> 366 KiB <i></i> Free &amp; open source</p>
+        <a class="warning" href="#verify"><svg><use href="#shield"/></svg>Unsigned · Admin access on request</a>
       </div>
       <figure id="preview" aria-label="Screenshots with simulated hardware">
         <div class="window">
@@ -72,13 +72,13 @@
     <div>
       <svg viewBox="0 0 32 32"><path d="M4 23a14 14 0 1 1 24 0M6 11l2 1m8-7v3m10 3-2 1M16 19l5-5"/><circle cx="16" cy="19" r="2.2"/></svg>
       <h2>Power on your terms</h2>
-      <p>Pick Quiet, Balanced or Performance. Customize CPU boost and refresh rate for each mode, then let the charger switch them for you.</p>
+      <p>Tune CPU boost and refresh rate for each mode. Review your changes and restore original power settings when you want to go back.</p>
       <a class="preview-link" href="assets/dark-settings.png" data-page="5">See mode settings <svg><use href="#arrow"/></svg></a>
     </div>
     <div>
       <svg viewBox="0 0 32 32"><rect x="2" y="8" width="25" height="16" rx="3"/><path d="M30 14v4M6 16h4l3-5 4 10 3-5h3"/></svg>
       <h2>Know your battery</h2>
-      <p>Check health, see which apps used the most energy and compare seven days of use with the charge lost while asleep or off.</p>
+      <p>See how much charge you lost overnight, compare recent breaks and check battery health. Open app energy use when you need more detail.</p>
       <a class="preview-link" href="assets/dark-battery.png" data-page="1">See battery history <svg><use href="#arrow"/></svg></a>
     </div>
     <div>
@@ -92,14 +92,14 @@
     <div>
       <p class="kicker">Compatibility</p>
       <h2>Will it work on my Dell?</h2>
-      <p>XPS Control checks for features individually. What you see depends on your hardware, BIOS and drivers. So far, one laptop has been tested in person.</p>
+      <p>XPS Control checks for features individually. What you see depends on your hardware, BIOS and drivers. Earlier releases were tested on one laptop. The new restore and admin windows still need testing on an XPS.</p>
       <p>Have a different model? Tell us which controls appear. You can help without changing a single setting.</p>
       <a class="contribute" href="https://github.com/eduardopy/xps-control/issues/new?template=compatibility.yml">Share a model report <svg><use href="#out"/></svg></a>
     </div>
     <div class="model">
       <div><h3>XPS 13 <span>DX13260</span></h3><p>Intel Core 5 320 · BIOS 1.6.0 · Windows 11 25H2 / 26H2</p></div>
       <dl>
-        <dt>Tested on hardware</dt>
+        <dt>Earlier hardware checks</dt>
         <dd>Power modes, CPU boost, refresh rate, Intel display settings, sleep, presence, touchpad, audio and pausing background software.</dd>
         <dt>Simulated only</dt>
         <dd>Wi-Fi band, launching at sign-in and following the charger.</dd>
@@ -112,21 +112,30 @@
     <div><p class="kicker">FAQ</p><h2>Before you run it</h2><p>Unofficial and experimental. Independent of Dell, Intel and Microsoft.</p></div>
     <div class="answers">
       <details id="verify">
-        <summary>Why does Windows ask for permission?</summary>
-        <p>The app requests administrator access at startup for firmware and system settings. This includes demo mode. The executable is unsigned, so Windows may show an unknown publisher warning. Only run software you trust.</p>
-        <p>Compare the file with the <a href="https://github.com/eduardopy/xps-control/releases/tag/v0.12.1">release checksum</a> or <a href="https://github.com/eduardopy/xps-control#build">build it yourself</a>. A matching hash confirms the bytes match this release. It does not verify the publisher.</p>
+        <summary>When does Windows ask for permission?</summary>
+        <p>The tray app and demo launch without requesting admin access. Choose <strong>Open as admin</strong> for firmware, energy use by app, Wi-Fi band, services, machine startup apps, Start with Windows or a BIOS restart. Approve as the same account. Closing that window ends its access. The EXE is unsigned, so Windows may show an unknown publisher warning. Only run software you trust.</p>
+        <p>Compare the file with the <a href="https://github.com/eduardopy/xps-control/releases/tag/v0.13.0">release checksum</a> or <a href="https://github.com/eduardopy/xps-control#build">build it yourself</a>. A matching hash confirms the bytes match this release. It does not verify the publisher.</p>
         <div class="checker">
-          <label for="check-file">Check a downloaded copy of v0.12.1</label>
+          <label for="check-file">Check a downloaded copy of v0.13.0</label>
           <p>The file stays in this browser. This check does not run or upload it.</p>
           <input type="file" id="check-file" accept=".exe">
           <output id="result" aria-live="polite"></output>
           <small>Expected SHA-256</small>
-          <code id="hash">256b2a4432c1fc18c45f3acdf4dc998682cc7e2a4f91cbfe69ccb449ca639a99</code>
+          <code id="hash">9641bceb3cd7d0ddb099ecd03a39081f33f4666d5ea27fbdba8d68f6dcc38c8a</code>
         </div>
       </details>
       <details>
         <summary>How do I try it without changing settings?</summary>
         <p>Browse the screenshots above without downloading anything. For the app’s simulated laptop, run <code>.\XpsControl.exe --demo</code> in PowerShell from its folder. Demo values are examples. For live use, open the EXE normally.</p>
+      </details>
+      <details>
+        <summary>Which changes can I undo?</summary>
+        <p>Open <strong>Settings → Restore settings → Review</strong>. You’ll see original and current values for Windows power mode, CPU boost, refresh rate and the screen, sleep and lid power settings changed since v0.13. Later changes outside the app are skipped. Use the same plan and display, and check power modes on battery and AC.</p>
+        <p>Restoring mode controls clears their remembered charger choice. Turn off automation if you want to keep the restored values. Reverse other changes, including firmware and paused software, separately.</p>
+      </details>
+      <details>
+        <summary>How does overnight drain work?</summary>
+        <p>Battery shows the latest three completed sleep or off periods of at least an hour on battery from the past week. Windows can count time powered off. The report shows how much charge was lost, but it can’t identify a culprit. No overnight logging is needed.</p>
       </details>
       <details>
         <summary>Does it replace Dell software or control the fans?</summary>
@@ -144,7 +153,7 @@
       <details>
         <summary>How do I update or remove it?</summary>
         <p>Settings can persist after you exit. Note the original values before changing them. To remove the app, turn off automation and Start with Windows. Restore your settings on both battery and AC power, and set any software you paused back to Running. Right-click the tray icon and choose Exit. Delete the EXE and any startup copy in <code>C:\Program Files\XPS Control</code>.</p>
-        <p>To update, exit the old version and open the new EXE. If you use Start with Windows, switch that setting off and back on in the new version.</p>
+        <p>If you use Start with Windows, turn it off in the old version before exiting. Open the new EXE and enable it again. Otherwise an older elevated copy can still start at sign-in.</p>
       </details>
     </div>
   </section>
@@ -152,7 +161,7 @@
 <footer><div class="wrap">
   <a class="brand" href="./"><img src="assets/mark.svg" width="28" height="28" alt="">XPS Control</a>
   <div>Made by <a href="https://github.com/eduardopy">eduardopy</a></div>
-  <nav aria-label="Footer"><a href="https://github.com/eduardopy/xps-control/blob/main/LICENSE">MIT license</a><a href="https://github.com/eduardopy/xps-control/issues/new?template=bug.yml">Report a bug</a><a href="https://github.com/eduardopy/xps-control/releases/tag/v0.12.1">Releases</a></nav>
+  <nav aria-label="Footer"><a href="https://github.com/eduardopy/xps-control/blob/main/LICENSE">MIT license</a><a href="https://github.com/eduardopy/xps-control/issues/new?template=bug.yml">Report a bug</a><a href="https://github.com/eduardopy/xps-control/releases/tag/v0.13.0">Releases</a></nav>
 </div></footer>
 <dialog id="large" aria-label="Full screenshot">
   <div class="top"><strong id="caption"></strong><button aria-label="Close preview" id="close">×</button></div>
