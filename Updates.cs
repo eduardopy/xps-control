@@ -31,7 +31,67 @@ namespace XpsControl
     }
 
     /// <summary>What a check found. Compared: how many of Dell's packages could be matched to this laptop.</summary>
-    class UpdateList { public readonly List<UpdateItem> Items = new List<UpdateItem>(); public readonly List<string> Problems = new List<string>(); public int Compared; }
+    class UpdateList
+    {
+        public readonly List<UpdateItem> Items = new List<UpdateItem>(); public readonly List<string> Problems = new List<string>(); public int Compared;
+
+        static string Clean(string s) { return Regex.Replace(s ?? "", @"[\t\r\n]+", " "); }
+
+        /// <summary>One line for each thing found, for the way from the helper to the app.</summary>
+        public string Save()
+        {
+            return "Compared\t" + Compared.ToString(CultureInfo.InvariantCulture) + "\n" + string.Concat(Problems.Select(p => "Problem\t" + Clean(p) + "\n")) + string.Concat(Items.Select(u => string.Join("\t", "Item", Clean(u.Name), Clean(u.Installed), Clean(u.Offered), Clean(u.Page),
+                u.Date == null ? "" : u.Date.Value.Ticks.ToString(CultureInfo.InvariantCulture), u.Megabytes.ToString(CultureInfo.InvariantCulture)) + "\n"));
+        }
+
+        /// <summary>Null when the text is not a complete answer.</summary>
+        public static UpdateList Parse(string text)
+        {
+            var list = new UpdateList(); bool complete = false;
+            Func<string, string> some = s => s == "" ? null : s;
+            foreach (string line in (text ?? "").Split('\n'))
+            {
+                var f = line.Split('\t'); long ticks = 0, size = 0;
+                if (f[0] == "Compared" && f.Length == 2) complete = int.TryParse(f[1], NumberStyles.None, CultureInfo.InvariantCulture, out list.Compared);
+                else if (f[0] == "Problem" && f.Length == 2) list.Problems.Add(f[1]);
+                else if (f[0] == "Item" && f.Length == 7 && (f[5] == "" || long.TryParse(f[5], NumberStyles.None, CultureInfo.InvariantCulture, out ticks)) && long.TryParse(f[6], NumberStyles.None, CultureInfo.InvariantCulture, out size))
+                    list.Items.Add(new UpdateItem { Name = f[1], Installed = some(f[2]), Offered = some(f[3]), Page = some(f[4]), Date = ticks == 0 ? (DateTime?)null : new DateTime(ticks), Megabytes = size });
+            }
+            return complete ? list : null;
+        }
+    }
+
+    /// <summary>
+    /// Runs the update check in a second copy of this app that ends with it. Windows' update parts would otherwise stay loaded,
+    /// 10 to 20 MB of memory, until the app is closed.
+    /// </summary>
+    static class UpdateHelper
+    {
+        public const string Switch = "--check-updates";
+
+        /// <summary>What the second copy does.</summary>
+        public static int Run()
+        {
+            UpdateList found;
+            try { found = new DellHardware().FindUpdates(); }
+            catch (Exception e) { found = new UpdateList(); found.Problems.Add(e.Message); }
+            using (var o = new StreamWriter(Console.OpenStandardOutput(), new System.Text.UTF8Encoding(false))) o.Write(found.Save());
+            return 0;
+        }
+
+        public static UpdateList Ask()
+        {
+            var how = new ProcessStartInfo(typeof(UpdateHelper).Assembly.Location, Switch) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, StandardOutputEncoding = System.Text.Encoding.UTF8 };
+            using (var p = Process.Start(how))
+            {
+                var answer = p.StandardOutput.ReadToEndAsync();
+                if (!p.WaitForExit(180000)) { try { p.Kill(); } catch (InvalidOperationException) { } throw new HardwareException("The update check took too long."); }
+                var found = UpdateList.Parse(answer.Result);
+                if (found == null) throw new HardwareException("The update check stopped without an answer (code " + p.ExitCode + ").");
+                return found;
+            }
+        }
+    }
 
     static class Versions
     {

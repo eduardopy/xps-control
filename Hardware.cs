@@ -15,7 +15,7 @@ using Microsoft.Win32;
 
 namespace XpsControl
 {
-    static class App { public const string Version = "0.12.0"; }
+    static class App { public const string Version = "0.12.1"; }
 
     /// <summary>A failure whose message is fit to show to the user.</summary>
     class HardwareException : Exception { public HardwareException(string m) : base(m) { } }
@@ -1605,7 +1605,7 @@ namespace XpsControl
             s.Ghz = highest(CpuSpeed) * highest(CpuBase) / 100000;
             s.Gpu = gpu == null || counters.Read(GpuUse).Count == 0 ? null : (double?)Math.Min(100, gpu.Value);
             s.Mbps = highest(Network) * 8 / 1000000;
-            try { s.Temperature = Readings.Warmest(QueryIfPresent(Wmi, "SELECT Temperature FROM EsifDeviceInformation").Select(z => Convert.ToInt32(z["Temperature"]))); }
+            try { s.Temperature = Readings.Warmest(QueryIfPresent(Wmi, "SELECT Temperature FROM EsifDeviceInformation").Select(z => { using (z) return Convert.ToInt32(z["Temperature"]); }).ToList()); }
             catch (ManagementException) { } // the other figures still count
             s.Fan = FanSpeed();
             var battery = new byte[32];
@@ -1801,7 +1801,10 @@ namespace XpsControl
             return found;
         }
 
-        public UpdateList CheckUpdates()
+        public UpdateList CheckUpdates() { return UpdateHelper.Ask(); }
+
+        /// <summary>The check itself. It runs in the helper.</summary>
+        public UpdateList FindUpdates()
         {
             var all = new UpdateList();
             var installed = InstalledDrivers();

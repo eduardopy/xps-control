@@ -1,4 +1,4 @@
-# XPS Control 0.12.0
+# XPS Control 0.12.1
 
 > **Unofficial and experimental.** Not made, endorsed or supported by Dell, Intel or Microsoft; their names belong to them. It changes real
 > laptop settings and comes without warranty. So far it has been tested on one laptop.

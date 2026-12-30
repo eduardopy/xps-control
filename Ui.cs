@@ -106,7 +106,7 @@ namespace XpsControl
             Deactivate += (s, e) => leaving.Start();
             Activated += (s, e) => leaving.Stop();
             timer.Tick += async (s, e) => await Poll();
-            VisibleChanged += (s, e) => { timer.Enabled = Visible; foreach (var t in tiles) t.Restart(); }; // nothing is read while the window is hidden
+            VisibleChanged += (s, e) => { timer.Enabled = Visible; foreach (var t in tiles) t.Restart(); if (!Visible && ready) Tidy(); }; // nothing is read while the window is hidden
             alertTimer.Tick += (s, e) => { CheckBattery(); Measure(); };
             Load += (s, e) => Start();
             Place();
@@ -330,6 +330,9 @@ namespace XpsControl
             Say(error ?? done ?? what + " is set.", error != null);
         }
 
+        /// <summary>Gives back what a big reading or the window left behind. .NET would keep it until it needs the room.</summary>
+        static void Tidy() { Task.Run(() => { GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect(); }); }
+
         void Say(string text, bool error) { toast.Say(text, error); }
 
         async Task Build()
@@ -363,6 +366,7 @@ namespace XpsControl
             await Section("Automatic modes", Page.Settings, BuildAutomatic);
             await Section("This app", Page.Settings, BuildApp);
             ready = true;
+            Tidy();
             if (problems.Count == 0) toast.Clear(); else Say(string.Join("\n", problems), true);
             SystemEvents.PowerModeChanged += PowerChanged;
             FollowCharger();
@@ -767,6 +771,7 @@ namespace XpsControl
             {
                 readRow.Sub = "Reading\u2026";
                 try { appPower = await Task.Run((Func<AppPowerList[]>)hw.ReadAppPower); appsRead = DateTime.Now; } catch (Exception e) { problem = problem ?? e.Message; }
+                Tidy();
             }
             readingBattery = false;
             ShowApps();
@@ -1197,7 +1202,7 @@ namespace XpsControl
                 if (found.Problems.Count > 0) Say(string.Join("\n", found.Problems), true);
             }
             catch (Exception e) { updateRow.Sub = ""; Say(e.Message, true); }
-            finally { checking = false; }
+            finally { checking = false; Tidy(); }
         }
 
         async Task BuildStartup()
@@ -1605,8 +1610,10 @@ namespace XpsControl
         static int Main(string[] args)
         {
             if (args.Contains("--self-test")) return SelfTest.Run();
+            if (args.Contains(UpdateHelper.Switch)) return UpdateHelper.Run();
             bool demo = args.Contains("--demo");
             bool first;
+            using (new System.IO.FileStream(typeof(Program).Assembly.Location, System.IO.FileMode.Open, System.IO.FileAccess.Read, System.IO.FileShare.Read)) // nobody can swap this file while the app, which runs as admin, may start it again
             using (var one = new Mutex(true, demo ? "XpsControl.Demo" : "XpsControl.SingleInstance", out first))
             {
                 if (!first) { MessageBox.Show("XPS Control is already running. Look for it in the tray.", "XPS Control"); return 1; }
