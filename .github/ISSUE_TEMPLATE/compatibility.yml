@@ -1,0 +1,36 @@
+name: Laptop compatibility
+description: Tell us which controls appear on a real laptop.
+title: "[Model] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This issue will be public. Leave out service tags, serial numbers, usernames, paths, app lists and full reports.
+  - type: input
+    id: model
+    attributes:
+      label: Laptop model
+      placeholder: XPS 13 DX13260
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: XPS Control and Windows versions
+      description: Include the BIOS version if known.
+      placeholder: XPS Control 0.12.1, Windows 11 25H2, BIOS 1.6.0
+    validations:
+      required: true
+  - type: textarea
+    id: visible
+    attributes:
+      label: Which controls appear or are missing?
+      description: Use the normal app. Demo mode shows simulated features. You can report what you see without changing settings.
+      placeholder: I see CPU boost and refresh rate. Fan speed and Dell thermal modes are missing.
+    validations:
+      required: true
+  - type: textarea
+    id: tested
+    attributes:
+      label: Which changes have you already tried, if any?
+      description: Mention what worked or failed. There is no need to try new settings for this report.

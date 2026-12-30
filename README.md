@@ -1,38 +1,37 @@
-# XPS Control 0.12.1
+# XPS Control
 
-> **Unofficial and experimental.** Not made, endorsed or supported by Dell, Intel or Microsoft; their names belong to them. It changes real
-> laptop settings and comes without warranty. So far it has been tested on one laptop.
+Switch power modes, tune CPU boost and refresh rate, and see which apps use your battery from the Windows tray. A single portable executable for Dell laptops, with no installer or extra service.
 
-A small tray app for Dell laptops that puts the useful controls in one compact window: Quiet, Balanced and Performance modes
-that you can edit, CPU boost, what uses the battery, refresh rate, display profiles, brightness, live graphs and fan speed, sleep and lid settings, presence sensing,
-touchpad, sound, picture settings, Wi-Fi band, an 80% charge alert, automatic modes, an update check, startup apps, Windows' suggestions and pausing Dell's and Intel's background software. Dell thermal modes and charge limits appear on laptops that offer them.
-One exe of about 350 KB. It uses .NET Framework 4.8, which Windows 11 already includes. No service, and no
-network access unless you click Check for updates or Look for a newer version. While the window is hidden it checks only the battery and the mode in use, once a minute, and only if you turned on the charge alert, Quiet at low battery or the comparison of modes. The live graphs stay in memory and are never sent anywhere.
+[**Preview all six screens**](https://eduardopy.github.io/xps-control/) · [**Download v0.12.1**](https://github.com/eduardopy/xps-control/releases/download/v0.12.1/XpsControl.exe) · [Release notes and SHA-256](https://github.com/eduardopy/xps-control/releases/tag/v0.12.1)
 
-**Status:** modes, refresh rate, display, power, presence, touchpad, sound and Intel settings, and pausing software, were tested on an XPS 13
-DX13260. The Wi-Fi band, starting with Windows and following the charger were tested only with a simulated laptop.
+**Windows 11 x64 · 339 KiB · MIT**. Uses .NET Framework 4.8, included with Windows 11.
 
-- `XpsControl.exe` asks for administrator rights, because Dell's firmware refuses its calls without them.
-- `XpsControl.exe --demo` shows the window with a pretend laptop and changes nothing.
-- **Copy report** copies what this laptop supports. It only reads, and leaves out serial numbers.
+> **Experimental, unsigned and requires administrator access**, even in demo mode. Only run builds you trust. The app can change persistent settings. One laptop has been tested so far. This independent project comes without warranty or endorsement from Dell, Intel or Microsoft.
 
-Starting the app only reads, until you turn on Auto refresh rate or pick a mode. The mode you last picked on battery, or
-plugged in, comes back when the charger changes. Turn that off under Settings, Follow the charger.
-The window closes to the tray when you click somewhere else, unless you turn on Stay open on the Settings page.
-Every change is read back from the laptop, and a refusal is shown. Settings stay after you close or delete the app.
-Before deleting it, choose Balanced and turn CPU boost on, both on battery and plugged in, set Dell's software to Running and turn Start with Windows off. Then delete
-`C:\Program Files\XPS Control` as well.
+[![XPS Control home screen with simulated readings](docs/assets/preview.png)](https://eduardopy.github.io/xps-control/)
+
+## Getting started
+
+- [Browse the preview](https://eduardopy.github.io/xps-control/) without running anything, or run `.\XpsControl.exe --demo` in PowerShell to explore a simulated laptop.
+- For live controls, open `XpsControl.exe`. Note your original settings before you change them. The 80% charge alert is a notification. Fan speed is read-only.
+- Under **Settings**, you can turn off **Follow the charger** to stop switching between your last battery and AC modes. **Stay open** keeps the window visible when you click elsewhere.
+- To update, exit the previous version from the tray and open the new one. If you use **Start with Windows**, turn it off and back on in the new version to refresh the startup copy.
+- To remove, disable automatic modes, Auto refresh rate and **Start with Windows**. Restore your settings on both battery and AC power. Set any software you paused back to **Running**. Right-click the tray icon, choose **Exit** and delete the executable and any startup copy in `C:\Program Files\XPS Control`. Deleting the app alone does not undo changes.
+
+While hidden, the app checks battery and mode once a minute only if the charge alert, Quiet at low battery or mode comparison needs them. Live graphs stay in memory. The app goes online when you request an update check.
 
 ## Tested laptops
 
 | Laptop | Windows | What works | Not offered by the laptop |
 |---|---|---|---|
-| XPS 13 DX13260 (2026, Intel Core 5 320, BIOS 1.6.0) | 11, 25H2 and 26H2 | Everything on this page, except as said under Status | Dell thermal modes, charge limit |
+| XPS 13 DX13260 (2026, Intel Core 5 320, BIOS 1.6.0) | 11, 25H2 and 26H2 | Power modes, CPU boost, refresh rate, display, sleep, presence, touchpad, sound, Intel settings and pausing software | Dell thermal modes, charge limit |
+
+Wi-Fi band, starting with Windows and following the charger have only been tested on a simulated laptop.
 
 The app looks for each feature instead of the model, so other Dell laptops may work, and what is missing is hidden. **Dell thermal modes and charge
 limits have not yet run on a laptop that offers them.** AMD, Snapdragon and NVIDIA models are untested, and graphics cards cannot be switched.
 
-To add a laptop, open the Settings page, click **Copy a report** and paste it into an issue with what worked and what did not. It has no serial numbers.
+Have another model? [Share which controls appear](https://github.com/eduardopy/xps-control/issues/new?template=compatibility.yml) without changing anything, or [report a bug](https://github.com/eduardopy/xps-control/issues/new?template=bug.yml). **Copy a report** in Settings is for local review. It can include startup apps and error details. Keep full reports, service tags and other identifying details private.
 
 ## Without Dell's software
 
@@ -88,12 +87,21 @@ taken only while the menu is open.
 - **Which mode lasts longest** is off until you turn it on. The app then notes once a minute how much the battery lost in the mode in use, and shows a
   figure after half an hour. Time asleep or plugged in does not count. Only the totals for each mode are kept, in `HKLM\SOFTWARE\XpsControl`.
 
-The names of your apps stay on the page: they are not saved, sent or put in the report.
+The battery page keeps energy usage by app local. The separate laptop report can list startup apps.
 
 ## Build
 
 Extract the zip, then double-click `build.cmd`. It uses the C# compiler that Windows already includes, so the
 source stays within C# 5. With the .NET SDK, `dotnet build -c Release` works too.
+
+To reproduce [v0.12.1](https://github.com/eduardopy/xps-control/tree/v0.12.1), use a clean copy of that tag on Windows with .NET SDK 10.0.303. Other compilers, including the one used by `build.cmd`, can produce different bytes.
+
+```powershell
+dotnet build -c Release -p:ContinuousIntegrationBuild=true --artifacts-path ..\xps-build
+Get-FileHash ..\xps-build\bin\XpsControl\release\XpsControl.exe -Algorithm SHA256
+```
+
+Compare with the [release checksum](https://github.com/eduardopy/xps-control/releases/download/v0.12.1/SHA256SUMS.txt). A matching hash confirms file integrity but does not establish the publisher's identity.
 
 ## How it talks to the laptop
 

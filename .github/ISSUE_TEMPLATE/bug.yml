@@ -1,0 +1,37 @@
+name: Bug report
+description: Report a problem with XPS Control.
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This issue will be public. Leave out service tags, serial numbers, usernames, paths, app lists and full reports.
+  - type: input
+    id: model
+    attributes:
+      label: Laptop model
+      placeholder: XPS 13 DX13260
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: XPS Control and Windows versions
+      description: Include the BIOS version if known.
+      placeholder: XPS Control 0.12.1, Windows 11 25H2, BIOS 1.6.0
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: What did you do?
+      description: Mention whether you used demo mode, battery or AC power. No need to repeat a change that caused trouble.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: What happened and what did you expect?
+      description: Include any relevant error message after removing personal details.
+    validations:
+      required: true
