@@ -2,17 +2,17 @@
 
 Switch power modes, tune CPU boost and refresh rate, and see which apps use your battery from the Windows tray. A single portable executable for Dell laptops, with no installer or extra service.
 
-[**Preview all six screens**](https://xps-control.eduardopy.chatgpt.site/) · [**Download v0.13.0**](https://github.com/eduardopy/xps-control/releases/download/v0.13.0/XpsControl.exe) · [Release notes and SHA-256](https://github.com/eduardopy/xps-control/releases/tag/v0.13.0)
+[**Preview all six screens**](#the-window) · [**Download v0.13.0**](https://github.com/eduardopy/xps-control/releases/download/v0.13.0/XpsControl.exe) · [Release notes and SHA-256](https://github.com/eduardopy/xps-control/releases/tag/v0.13.0)
 
 **Windows 11 x64 · 366 KiB · MIT**. Uses .NET Framework 4.8, included with Windows 11.
 
 > **Experimental and unsigned.** Launch normally or with `--demo` without requesting administrator privileges. Choose **Open as admin** for a task that requires them. Only run builds you trust. The app can change persistent settings. One laptop has been tested so far. This independent project comes without warranty or endorsement from Dell, Intel or Microsoft.
 
-[![XPS Control home screen with simulated readings](docs/assets/preview.png)](https://xps-control.eduardopy.chatgpt.site/)
+[![XPS Control home screen with simulated readings](docs/assets/preview.png)](#the-window)
 
 ## Getting started
 
-- [Browse the preview](https://xps-control.eduardopy.chatgpt.site/) without running anything, or run `.\XpsControl.exe --demo` in PowerShell to explore a simulated laptop.
+- [Browse the screenshots](#the-window) without running anything, or run `.\XpsControl.exe --demo` in PowerShell to explore a simulated laptop.
 - For live controls, open `XpsControl.exe`. Note your original settings before you change them. The 80% charge alert is a notification. Fan speed is read-only.
 - Under **Settings**, you can turn off **Follow the charger** to stop switching between your last battery and AC modes. **Stay open** keeps the window visible when you click elsewhere.
 - **Upgrading from an earlier release?** If you use Start with Windows, turn it off in the old version, exit from the tray, then enable it in the new version. Otherwise Windows can keep launching the older elevated copy.
@@ -55,14 +55,14 @@ The basic controls work without Dell apps. Fan speed needs a compatible Dell dia
 
 Always the same size, with six pages on the left. Hover over a setting, or click its name, for an explanation. Esc closes the window to the tray.
 
-| Page | What is there |
-|---|---|
-| Home | Live readings, mode, CPU boost, refresh rate, brightness, volume, microphone |
-| Battery | How long it lasts, charging, screen, sleep and lid, what used the battery, comparing the modes |
-| Display | Display profiles, brightness, color, picture, Intel's power saving and game settings |
-| Devices | Sound, touchpad, Wi-Fi band, presence sensing |
-| Apps | Dell's and Intel's background software, updates, startup apps, Windows' tips |
-| Settings | What each mode does, automatic modes, this app, keyboard shortcuts, BIOS menu, report |
+| Page | Screenshots | Controls and readings |
+|---|---|---|
+| Home | [Light](docs/assets/light-home.png) · [Dark](docs/assets/dark-home.png) | Live readings, mode, CPU boost, refresh rate, brightness, volume, microphone |
+| Battery | [Light](docs/assets/light-battery.png) · [Dark](docs/assets/dark-battery.png) | Battery life, overnight drain, charging, screen, sleep and lid, what used the battery, comparing the modes |
+| Display | [Light](docs/assets/light-display.png) · [Dark](docs/assets/dark-display.png) | Display profiles, brightness, color, picture, Intel's power saving and game settings |
+| Devices | [Light](docs/assets/light-devices.png) · [Dark](docs/assets/dark-devices.png) | Sound, touchpad, Wi-Fi band, presence sensing |
+| Apps | [Light](docs/assets/light-apps.png) · [Dark](docs/assets/dark-apps.png) | Dell's and Intel's background software, updates, startup apps, Windows' tips |
+| Settings | [Light](docs/assets/light-settings.png) · [Dark](docs/assets/dark-settings.png) | Restore settings, mode editor, automatic modes, startup, keyboard shortcuts, BIOS menu, report |
 
 ## Modes
 
