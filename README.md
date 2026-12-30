@@ -2,17 +2,17 @@
 
 Switch power modes, tune CPU boost and refresh rate, and see which apps use your battery from the Windows tray. A single portable executable for Dell laptops, with no installer or extra service.
 
-[**Preview all six screens**](https://eduardopy.github.io/xps-control/) · [**Download v0.12.1**](https://github.com/eduardopy/xps-control/releases/download/v0.12.1/XpsControl.exe) · [Release notes and SHA-256](https://github.com/eduardopy/xps-control/releases/tag/v0.12.1)
+[**Preview all six screens**](https://xps-control.eduardopy.chatgpt.site/) · [**Download v0.12.1**](https://github.com/eduardopy/xps-control/releases/download/v0.12.1/XpsControl.exe) · [Release notes and SHA-256](https://github.com/eduardopy/xps-control/releases/tag/v0.12.1)
 
 **Windows 11 x64 · 339 KiB · MIT**. Uses .NET Framework 4.8, included with Windows 11.
 
 > **Experimental, unsigned and requires administrator access**, even in demo mode. Only run builds you trust. The app can change persistent settings. One laptop has been tested so far. This independent project comes without warranty or endorsement from Dell, Intel or Microsoft.
 
-[![XPS Control home screen with simulated readings](docs/assets/preview.png)](https://eduardopy.github.io/xps-control/)
+[![XPS Control home screen with simulated readings](docs/assets/preview.png)](https://xps-control.eduardopy.chatgpt.site/)
 
 ## Getting started
 
-- [Browse the preview](https://eduardopy.github.io/xps-control/) without running anything, or run `.\XpsControl.exe --demo` in PowerShell to explore a simulated laptop.
+- [Browse the preview](https://xps-control.eduardopy.chatgpt.site/) without running anything, or run `.\XpsControl.exe --demo` in PowerShell to explore a simulated laptop.
 - For live controls, open `XpsControl.exe`. Note your original settings before you change them. The 80% charge alert is a notification. Fan speed is read-only.
 - Under **Settings**, you can turn off **Follow the charger** to stop switching between your last battery and AC modes. **Stay open** keeps the window visible when you click elsewhere.
 - To update, exit the previous version from the tray and open the new one. If you use **Start with Windows**, turn it off and back on in the new version to refresh the startup copy.
