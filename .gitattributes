@@ -1,0 +1,2 @@
+# The Windows manifest is embedded verbatim in the release executable.
+app.manifest text eol=lf
